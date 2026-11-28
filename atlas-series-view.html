@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Yae · Четыре нейросети</title>
+<style>
+  :root { color-scheme:dark; background:#0c161a; color:#e3f5ee; font:16px system-ui,sans-serif; }
+  body { margin:0; }
+  main { max-width:1020px; margin:auto; padding:clamp(20px,5vw,56px); }
+  h1 { font-size:clamp(26px,5vw,40px); margin:0; }
+  h2 { font-size:1.1rem; margin:0; }
+  h2 span { color:#7aeac6; white-space:nowrap; }
+  p,dt { color:#b1c9c6; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr)); gap:16px; }
+  section { min-width:0; background:#11232b; border:1px solid #27414a; padding:20px; border-radius:12px; }
+  .shape,dd,td:last-child { font-variant-numeric:tabular-nums; }
+  .shape { font-family:monospace; color:#9aeed7; }
+  dl { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+  dt { font-size:0.8rem; }
+  dd { margin:2px 0 0; font-size:1.05rem; }
+  summary { color:#9aeed7; cursor:pointer; }
+  table { width:100%; border-collapse:collapse; font-size:0.85rem; margin-top:12px; }
+  td,th { text-align:left; overflow-wrap:anywhere; padding:6px; border-bottom:1px solid #27414a; }
+</style>
+<main>
+<h1>Четыре нейросети Yae</h1>
+<p>В каждой плитке хранится значение нейрона и его исходящие веса. Все примеры прошли на GPU стенда и совпали с CPU. Время относится к одному входу с готовыми данными в VRAM.</p>
+<div class="grid">YAE_CARDS</div>
+</main>
+</html>

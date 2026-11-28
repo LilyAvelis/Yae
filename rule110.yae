@@ -1,0 +1,13 @@
+YAE-FIELD 1
+# One synchronous generation. Horizontal neighbors wrap at the atlas edges.
+LOAD center
+LOAD right
+XOR
+LOAD left
+NOT
+LOAD center
+AND
+LOAD right
+AND
+OR
+STORE

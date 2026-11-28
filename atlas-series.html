@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Yae · Четыре нейросети</title>
+<style>
+  :root { color-scheme:dark; background:#0c161a; color:#e3f5ee; font:16px system-ui,sans-serif; }
+  body { margin:0; }
+  main { max-width:1020px; margin:auto; padding:clamp(20px,5vw,56px); }
+  h1 { font-size:clamp(26px,5vw,40px); margin:0; }
+  h2 { font-size:1.1rem; margin:0; }
+  h2 span { color:#7aeac6; white-space:nowrap; }
+  p,dt { color:#b1c9c6; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr)); gap:16px; }
+  section { min-width:0; background:#11232b; border:1px solid #27414a; padding:20px; border-radius:12px; }
+  .shape,dd,td:last-child { font-variant-numeric:tabular-nums; }
+  .shape { font-family:monospace; color:#9aeed7; }
+  dl { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+  dt { font-size:0.8rem; }
+  dd { margin:2px 0 0; font-size:1.05rem; }
+  summary { color:#9aeed7; cursor:pointer; }
+  table { width:100%; border-collapse:collapse; font-size:0.85rem; margin-top:12px; }
+  td,th { text-align:left; overflow-wrap:anywhere; padding:6px; border-bottom:1px solid #27414a; }
+</style>
+<main>
+<h1>Четыре нейросети Yae</h1>
+<p>В каждой плитке хранится значение нейрона и его исходящие веса. Все примеры прошли на GPU стенда и совпали с CPU. Время относится к одному входу с готовыми данными в VRAM.</p>
+<div class="grid"><section><h2><span>★</span> Логическое И</h2><p>Два бита включают выход, когда оба равны единице.</p><p class='shape'>3 → 2</p>
+                <dl><div><dt>Ячеек весов</dt><dd>6</dd></div>
+                <div><dt>Ненулевых связей</dt><dd>6</dd></div>
+                <div><dt>Время на GPU</dt><dd>0.007 мс</dd></div>
+                <div><dt>Проверено</dt><dd>4/4</dd></div></dl>
+                <details><summary>Входы и ответы</summary><table>
+                <thead><tr><th>Вход</th><th>Класс</th><th>Оценки по классам</th></tr></thead><tbody><tr><td>00</td><td>Выключено</td><td>3, 0</td></tr><tr><td>01</td><td>Выключено</td><td>1, 0</td></tr><tr><td>10</td><td>Выключено</td><td>1, 0</td></tr><tr><td>11</td><td>Включено</td><td>0, 1</td></tr></tbody></table><p>Порядок классов — Выключено, Включено.</p></details></section><section><h2><span>★★</span> Фигуры 2×2</h2><p>Четыре бита задают пиксели квадрата сверху вниз, слева направо. Сеть распознаёт пустой квадрат и три направления пары.</p><p class='shape'>5 → 8 → 5</p>
+                <dl><div><dt>Ячеек весов</dt><dd>80</dd></div>
+                <div><dt>Ненулевых связей</dt><dd>44</dd></div>
+                <div><dt>Время на GPU</dt><dd>0.014 мс</dd></div>
+                <div><dt>Проверено</dt><dd>16/16</dd></div></dl>
+                <details><summary>Входы и ответы</summary><table>
+                <thead><tr><th>Вход</th><th>Класс</th><th>Оценки по классам</th></tr></thead><tbody><tr><td>0000</td><td>Пусто</td><td>2, 0, 0, 0, 1</td></tr><tr><td>0001</td><td>Другая фигура</td><td>0, 0, 0, 0, 1</td></tr><tr><td>0010</td><td>Другая фигура</td><td>0, 0, 0, 0, 1</td></tr><tr><td>0011</td><td>Горизонтальная пара</td><td>0, 2, 0, 0, 1</td></tr><tr><td>0100</td><td>Другая фигура</td><td>0, 0, 0, 0, 1</td></tr><tr><td>0101</td><td>Вертикальная пара</td><td>0, 0, 2, 0, 1</td></tr><tr><td>0110</td><td>Диагональная пара</td><td>0, 0, 0, 2, 1</td></tr><tr><td>0111</td><td>Другая фигура</td><td>0, 0, 0, 0, 1</td></tr><tr><td>1000</td><td>Другая фигура</td><td>0, 0, 0, 0, 1</td></tr><tr><td>1001</td><td>Диагональная пара</td><td>0, 0, 0, 2, 1</td></tr><tr><td>1010</td><td>Вертикальная пара</td><td>0, 0, 2, 0, 1</td></tr><tr><td>1011</td><td>Другая фигура</td><td>0, 0, 0, 0, 1</td></tr><tr><td>1100</td><td>Горизонтальная пара</td><td>0, 2, 0, 0, 1</td></tr><tr><td>1101</td><td>Другая фигура</td><td>0, 0, 0, 0, 1</td></tr><tr><td>1110</td><td>Другая фигура</td><td>0, 0, 0, 0, 1</td></tr><tr><td>1111</td><td>Другая фигура</td><td>0, 0, 0, 0, 1</td></tr></tbody></table><p>Порядок классов — Пусто, Горизонтальная пара, Вертикальная пара, Диагональная пара, Другая фигура.</p></details></section><section><h2><span>★★★</span> Детектор линий</h2><p>Фильтры ищут отрезки из четырёх пикселей на поле 8×8. Сеть подсчитывает совпадения в каждом направлении и выбирает класс.</p><p class='shape'>65 → 131 → 5 → 5</p>
+                <dl><div><dt>Ячеек весов</dt><dd>9195</dd></div>
+                <div><dt>Ненулевых связей</dt><dd>787</dd></div>
+                <div><dt>Время на GPU</dt><dd>0.022 мс</dd></div>
+                <div><dt>Проверено</dt><dd>10/10</dd></div></dl>
+                <details><summary>Входы и ответы</summary><table>
+                <thead><tr><th>Вход</th><th>Класс</th><th>Оценки по классам</th></tr></thead><tbody><tr><td>Горизонталь у верхнего края</td><td>горизонталь</td><td>2, 0, 0, 0, 1</td></tr><tr><td>Сдвинутая горизонталь с шумом</td><td>горизонталь</td><td>4, 0, 0, 0, 1</td></tr><tr><td>Вертикаль у правого края</td><td>вертикаль</td><td>0, 2, 0, 0, 1</td></tr><tr><td>Сдвинутая вертикаль с шумом</td><td>вертикаль</td><td>0, 2, 0, 0, 1</td></tr><tr><td>Диагональ вправо у нижнего края</td><td>диагональ вправо</td><td>0, 0, 2, 0, 1</td></tr><tr><td>Сдвинутая диагональ вправо с шумом</td><td>диагональ вправо</td><td>0, 0, 2, 0, 1</td></tr><tr><td>Диагональ влево у левого края</td><td>диагональ влево</td><td>0, 0, 0, 2, 1</td></tr><tr><td>Сдвинутая диагональ влево с шумом</td><td>диагональ влево</td><td>0, 0, 0, 2, 1</td></tr><tr><td>Пустое поле</td><td>нет линии</td><td>0, 0, 0, 0, 1</td></tr><tr><td>Короткие фрагменты</td><td>нет линии</td><td>0, 0, 0, 0, 1</td></tr></tbody></table><p>Порядок классов — горизонталь, вертикаль, диагональ вправо, диагональ влево, нет линии.</p></details></section><section><h2><span>★★★★</span> Распознавание сигнала</h2><p>Сеть читает 2048 датчиков, подавляет слабый шум, вычисляет локальный контраст, сравнивает блоки и определяет полосу с сигналом.</p><p class='shape'>2049 → 2048 → 2048 → 64 → 4</p>
+                <dl><div><dt>Ячеек весов</dt><dd>8521984</dd></div>
+                <div><dt>Ненулевых связей</dt><dd>14400</dd></div>
+                <div><dt>Время на GPU</dt><dd>0.076 мс</dd></div>
+                <div><dt>Проверено</dt><dd>8/8</dd></div></dl>
+                <details><summary>Входы и ответы</summary><table>
+                <thead><tr><th>Вход</th><th>Класс</th><th>Оценки по классам</th></tr></thead><tbody><tr><td>A без помех</td><td>сигнал A</td><td>3072, 0, 0, 0</td></tr><tr><td>B без помех</td><td>сигнал B</td><td>0, 3072, 0, 0</td></tr><tr><td>C без помех</td><td>сигнал C</td><td>0, 0, 3072, 0</td></tr><tr><td>D без помех</td><td>сигнал D</td><td>0, 0, 0, 3072</td></tr><tr><td>A с помехами и пропусками</td><td>сигнал A</td><td>2805, 9, 6, 0</td></tr><tr><td>B с помехами и пропусками</td><td>сигнал B</td><td>0, 2805, 6, 15</td></tr><tr><td>C с помехами и пропусками</td><td>сигнал C</td><td>6, 0, 2805, 15</td></tr><tr><td>D с помехами и пропусками</td><td>сигнал D</td><td>6, 9, 0, 2805</td></tr></tbody></table><p>Порядок классов — сигнал A, сигнал B, сигнал C, сигнал D.</p></details></section></div>
+</main>
+</html>

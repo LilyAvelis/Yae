@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Yae · Нейросеть в атласах</title>
+<style>
+  :root { color-scheme: dark; background:#0c161a; color:#e3f5ee; font: 16px system-ui,sans-serif; }
+  body { margin:0; }
+  main { max-width:760px; padding:clamp(24px,5vw,64px); margin:auto; }
+  h1 { font-size:clamp(24px,5vw,40px); margin:0 0 8px; }
+  h2 { font-size:16px; margin:0 0 16px; }
+  .layers { display:grid; grid-template-columns:repeat(auto-fit,minmax(128px,1fr)); gap:16px; }
+  section { background:#11232b; border:1px solid #27414a; padding:16px; border-radius:12px; }
+  .tile { display:grid; grid-template-columns:repeat(var(--columns),45px); gap:3px; margin-bottom:10px; width:max-content; }
+  .tile span { display:grid; place-items:center; height:45px; border-radius:4px; font:600 18px monospace; }
+  .value { background:#7aeac6; color:#103024; }
+  .weight { background:#3d5977; color:#e4efff; }
+  .empty { background:#182e37; }
+  p { color:#b1c9c6; }
+  .key { display:flex; flex-wrap:wrap; gap:16px; margin:22px 0; }
+  .key span { padding:5px 9px; border-radius:4px; }
+</style>
+<main>
+<h1>Нейросеть из атласов</h1>
+<p>XOR для входа (1, 0). Значения в плитках прочитаны после прогона на GPU.</p>
+<div class="key"><span class="value">Значение нейрона</span><span class="weight">Вес исходящей связи</span></div>
+<div class="layers"><section><h2>Вход</h2><div class='tile' style='--columns:2' aria-label='Нейрон 1'><span class='value' title='Значение нейрона'>1</span><span class='weight' title='Вес к нейрону 1'>+1</span><span class='weight' title='Вес к нейрону 2'>-1</span><span class='empty' title='Свободная ячейка'></span></div><div class='tile' style='--columns:2' aria-label='Нейрон 2'><span class='value' title='Значение нейрона'>0</span><span class='weight' title='Вес к нейрону 1'>-1</span><span class='weight' title='Вес к нейрону 2'>+1</span><span class='empty' title='Свободная ячейка'></span></div></section><section><h2>Скрытый слой</h2><div class='tile' style='--columns:2' aria-label='Нейрон 1'><span class='value' title='Значение нейрона'>1</span><span class='weight' title='Вес к нейрону 1'>+1</span><span class='empty' title='Свободная ячейка'></span><span class='empty' title='Свободная ячейка'></span></div><div class='tile' style='--columns:2' aria-label='Нейрон 2'><span class='value' title='Значение нейрона'>0</span><span class='weight' title='Вес к нейрону 1'>+1</span><span class='empty' title='Свободная ячейка'></span><span class='empty' title='Свободная ячейка'></span></div></section><section><h2>Выход</h2><div class='tile' style='--columns:1' aria-label='Нейрон 1'><span class='value' title='Значение нейрона'>1</span></div></section></div>
+<p>Синие ячейки идут по порядку нейронов следующего слоя.</p>
+</main>
+</html>
