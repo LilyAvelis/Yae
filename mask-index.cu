@@ -87,3 +87,23 @@ extern "C" __global__ void triangle_counts(const Word* forward, const uint2* edg
     count = block_sum(count);
     if (threadIdx.x == 0) partial[blockIdx.x] = count;
 }
+// Each query is [length, eight mask-row indices]; valid[0..8) has one
+// start-position bitmap per phrase length. Queries and counts remain ordered.
+extern "C" __global__ void phrase_diverse_count(const Word* masks,const Word* valid,
+        const unsigned* queries,unsigned words,unsigned cells,Word* partial) {
+    const unsigned* q=queries+(size_t)blockIdx.y*9;
+    unsigned len=q[0]; Word count=0;
+    for(unsigned w=blockIdx.x*blockDim.x+threadIdx.x; w<words; w+=gridDim.x*blockDim.x) {
+        Word hits=valid[(size_t)(len-1)*words+w];
+        for(unsigned j=0;j<len;++j) {
+            const Word* row=masks+(size_t)q[j+1]*words;
+            Word bits=row[w];
+            if(j)bits=(bits>>j)|((w+1<words?row[w+1]:0)<<(64-j));
+            hits &= bits;
+        }
+        if(w+1==words && cells%64)hits &= (1ULL<<(cells%64))-1;
+        count+=__popcll(hits);
+    }
+    count=block_sum(count);
+    if(threadIdx.x==0)partial[blockIdx.y*gridDim.x+blockIdx.x]=count;
+}

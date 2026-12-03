@@ -12,6 +12,14 @@ extern "C" __global__ void forest_exponents_init(
     exponents[static_cast<unsigned long long>(blockIdx.y) * (count + 1) + p] = exponent;
 }
 
+extern "C" __global__ void forest_exponents_seed(
+    const ForestWord* factorial, ForestWord* exponents, ForestWord count
+) {
+    const ForestWord p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p > count) return;
+    exponents[static_cast<unsigned long long>(blockIdx.y) * (count + 1) + p] = factorial[p];
+}
+
 extern "C" __global__ void forest_exponents_subtract(
     const ForestWord* sizes, const ForestWord* spf, ForestWord* exponents, ForestWord count
 ) {

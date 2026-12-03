@@ -10,6 +10,7 @@ use std::{
 
 type Add = unsafe extern "C" fn(*mut u64, *const u64, *const u64, c_long) -> u64;
 type Mul = unsafe extern "C" fn(*mut u64, *const u64, *const u64, c_long);
+type Square = unsafe extern "C" fn(*mut u64, *const u64, c_long);
 type MulWord = unsafe extern "C" fn(*mut u64, *const u64, c_long, u64) -> u64;
 type DivWord = unsafe extern "C" fn(*mut u64, *const u64, c_long, u64);
 type MulUnequal = unsafe extern "C" fn(*mut u64, *const u64, c_long, *const u64, c_long) -> u64;
@@ -130,6 +131,7 @@ impl WordArithmetic<'_> {
 pub(super) struct Gmp {
     add: Add,
     mul: Mul,
+    square: Square,
     library: Library,
 }
 
@@ -171,7 +173,13 @@ impl Gmp {
             );
             let add = *library.get::<Add>(b"__gmpn_add_n\0").map_err(gmp_error)?;
             let mul = *library.get::<Mul>(b"__gmpn_mul_n\0").map_err(gmp_error)?;
-            Ok(Self { add, mul, library })
+            let square = *library.get::<Square>(b"__gmpn_sqr\0").map_err(gmp_error)?;
+            Ok(Self {
+                add,
+                mul,
+                square,
+                library,
+            })
         }
     }
 
@@ -208,6 +216,13 @@ impl Gmp {
         let n = c_long::try_from(a.len()).expect("GMP limb count fits mp_size_t");
         // No overlap and enough output limbs for the full exact product.
         unsafe { (self.mul)(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), n) };
+    }
+
+    pub(super) fn square(&self, a: &[u64], out: &mut [u64]) {
+        assert!(!a.is_empty() && out.len() == a.len() * 2);
+        let n = c_long::try_from(a.len()).expect("GMP limb count fits mp_size_t");
+        // No overlap and enough output limbs for the full exact square.
+        unsafe { (self.square)(out.as_mut_ptr(), a.as_ptr(), n) };
     }
 }
 

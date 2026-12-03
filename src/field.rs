@@ -1,4 +1,4 @@
-use crate::cuda::field as gpu;
+use crate::cuda::field::{self as gpu, Replay};
 use std::fs::{self, File};
 use std::hint::black_box;
 use std::io::{BufWriter, Write};
@@ -192,6 +192,9 @@ pub fn run(
     let mut full = [Duration::ZERO; REPEATS];
     let mut uploads = [Duration::ZERO; REPEATS];
     let mut downloads = [Duration::ZERO; REPEATS];
+    let mut ordinary_gpu = [Duration::ZERO; REPEATS];
+    let taps = gpu::linear_taps(program.rule);
+    let mut launches = 0;
     let mut reference = vec![0; initial.len()];
     let mut packed_next = vec![0; initial.len()];
     for time in &mut cpu {
@@ -232,7 +235,14 @@ pub fn run(
     }
     for index in 0..REPEATS {
         let start = Instant::now();
-        let run = gpu::run(&program.expression, &initial, stride as u32, steps, false)?;
+        let run = gpu::run(
+            &program.expression,
+            &initial,
+            stride as u32,
+            steps,
+            Replay::None,
+            taps,
+        )?;
         full[index] = start.elapsed();
         if run.final_frame != reference {
             return Err("GPU and CPU final frames differ".into());
@@ -240,6 +250,21 @@ pub fn run(
         resident[index] = run.update;
         uploads[index] = run.upload;
         downloads[index] = run.download;
+        launches = run.launches;
+        if taps.is_some() {
+            let baseline = gpu::run(
+                &program.expression,
+                &initial,
+                stride as u32,
+                steps,
+                Replay::None,
+                None,
+            )?;
+            if baseline.final_frame != reference {
+                return Err("Ordinary GPU field differs from CPU".into());
+            }
+            ordinary_gpu[index] = baseline.update;
+        }
     }
     let cpu_packed = median(cpu);
     let cpu_bytes = median(byte_cpu);
@@ -259,6 +284,10 @@ pub fn run(
     println!("input_preparation_ms: {:.3}", ms(preparation));
     println!("gpu_upload_ms: {:.3}", ms(median(uploads)));
     println!("gpu_resident_ms: {:.3}", ms(gpu_resident));
+    println!("gpu_launches: {launches}");
+    if taps.is_some() {
+        println!("gpu_stepwise_resident_ms: {:.3}", ms(median(ordinary_gpu)));
+    }
     println!("gpu_download_ms: {:.3}", ms(median(downloads)));
     println!("gpu_full_ms: {:.3}", ms(gpu_full));
     println!(
@@ -276,7 +305,14 @@ pub fn run(
 
     if let Some(path) = replay {
         let start = Instant::now();
-        let captured = gpu::run(&program.expression, &initial, stride as u32, steps, true)?;
+        let captured = gpu::run(
+            &program.expression,
+            &initial,
+            stride as u32,
+            steps,
+            Replay::Batched,
+            None,
+        )?;
         let capture_time = start.elapsed();
         let mut previous = &initial;
         let mut next = vec![0; initial.len()];
@@ -305,6 +341,54 @@ pub fn run(
 fn median(mut times: [Duration; REPEATS]) -> Duration {
     times.sort_unstable();
     times[REPEATS / 2]
+}
+
+pub fn replay_experiment() -> Result<(), String> {
+    let program = Program::parse(include_str!("../rule110.yae"))?;
+    for (width, height, steps) in [(96, 17, 33), (1024, 256, 240), (2048, 512, 200)] {
+        let stride = width / 32;
+        let initial: Vec<_> = (0..stride * height)
+            .map(|i| (i as u32).wrapping_mul(0x9e37_79b9).rotate_left(7))
+            .collect();
+        let mut cpu = initial.clone();
+        let mut next = vec![0; initial.len()];
+        let mut reference = vec![initial.clone()];
+        let start = Instant::now();
+        for _ in 0..steps {
+            packed_step(&cpu, &mut next, stride, |l, c, r| {
+                lut(program.rule, l, c, r)
+            });
+            std::mem::swap(&mut cpu, &mut next);
+            reference.push(cpu.clone());
+        }
+        let cpu_ms = start.elapsed().as_secs_f64() * 1000.;
+        let mut timings = [[Duration::ZERO; 2]; REPEATS];
+        for (sample, row) in timings.iter_mut().enumerate() {
+            for variant in [sample % 2, 1 - sample % 2] {
+                let mode = [Replay::PerFrame, Replay::Batched][variant];
+                let run = gpu::run(
+                    &program.expression,
+                    &initial,
+                    stride as u32,
+                    steps,
+                    mode,
+                    None,
+                )?;
+                if run.frames != reference || run.final_frame != cpu {
+                    return Err("Rule 110 replay differs from the CPU frames".into());
+                }
+                row[variant] = run.upload + run.update + run.download;
+            }
+        }
+        println!(
+            "field-replay width={width} height={height} steps={steps} frames={} gpu_return_bytes={} cpu_ms={cpu_ms:.4} per_frame_ms={:.4} batched_ms={:.4} parity=OK",
+            steps + 1,
+            steps * size_of_val(initial.as_slice()),
+            median(timings.map(|row| row[0])).as_secs_f64() * 1000.,
+            median(timings.map(|row| row[1])).as_secs_f64() * 1000.,
+        );
+    }
+    Ok(())
 }
 
 fn lut(rule: u8, left: u32, center: u32, right: u32) -> u32 {
@@ -432,4 +516,49 @@ fn write_replay(path: &Path, image: &Image, rule: u8, frames: &[Vec<u32>]) -> Re
         file.flush()
     };
     write().map_err(|error| format!("{}: {error}", path.display()))
+}
+
+#[cfg(test)]
+mod linear_tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_exactly_eight_homogeneous_linear_rules() {
+        let matched = (0..=255)
+            .filter(|&rule| gpu::linear_taps(rule).is_some())
+            .count();
+        assert_eq!(matched, 8);
+        assert_eq!(gpu::linear_taps(90), Some(5));
+        assert_eq!(gpu::linear_taps(110), None);
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA GPU and NVRTC"]
+    fn linear_field_matches_cpu_and_reports_launch_count() -> Result<(), String> {
+        let stride = 3;
+        let input = [1, 0x8000_0000, 3, 0xff, 0x100, 0x0101_0101];
+        for rule in (0..=255).filter(|&rule| gpu::linear_taps(rule).is_some()) {
+            for steps in [0, 65, 131] {
+                let mut reference = input.to_vec();
+                cpu_packed(
+                    &mut reference,
+                    &mut vec![0; input.len()],
+                    stride,
+                    steps,
+                    rule,
+                );
+                let actual = gpu::run(
+                    "0u",
+                    &input,
+                    stride as u32,
+                    steps,
+                    Replay::None,
+                    gpu::linear_taps(rule),
+                )?;
+                assert_eq!(actual.final_frame, reference, "rule={rule} steps={steps}");
+                assert_eq!(actual.launches, steps.count_ones() as usize);
+            }
+        }
+        Ok(())
+    }
 }

@@ -2,6 +2,8 @@ use crate::cuda::native::{Buffer, Kernel, Session, with_gpu};
 use rayon::prelude::*;
 use std::{ffi::c_void, time::Instant};
 
+pub(super) mod fused;
+
 const TILE: usize = 256;
 const TRIALS: usize = 5;
 const THREADS: usize = 16;
@@ -320,14 +322,14 @@ impl<'a> Device<'a> {
     }
 
     fn dispatch(&self, g: &Session<'_>, indexed: bool, output: Output) -> Result<(), String> {
-        let (mut words, mut n, mut tiles) = (self.words, self.n, self.tiles);
+        let (mut words, mut n) = (self.words, self.n);
         let (mut bounds, mut region, mut mask) = (
             self.bounds.address(),
             self.region.address(),
             self.mask.address(),
         );
         let block = [TILE as u32, 1, 1];
-        let grid = [tiles, 1, 1];
+        let grid = [self.tiles, 1, 1];
         unsafe {
             if indexed {
                 let (mut a, mut b, mut ranges) = (
@@ -337,7 +339,7 @@ impl<'a> Device<'a> {
                 );
                 g.launch(
                     &self.make,
-                    [tiles, 2, 1],
+                    [self.tiles, 2, 1],
                     block,
                     &mut [
                         ptr(&mut a),
@@ -378,31 +380,17 @@ impl<'a> Device<'a> {
             if matches!(output, Output::Mask) {
                 return Ok(());
             }
-            let (mut counts, mut offsets, mut total) = (
-                self.counts.address(),
-                self.offsets.address(),
-                self.total.address(),
-            );
-            let mut compact = u32::from(matches!(output, Output::Positions));
+            let mut counts = self.counts.address();
+            let compact = matches!(output, Output::Positions);
             g.launch(
                 &self.reduce,
                 grid,
                 block,
                 &mut [ptr(&mut mask), ptr(&mut words), ptr(&mut counts)],
             )?;
-            g.launch(
-                &self.finish,
-                [1, 1, 1],
-                block,
-                &mut [
-                    ptr(&mut counts),
-                    ptr(&mut tiles),
-                    ptr(&mut compact),
-                    ptr(&mut offsets),
-                    ptr(&mut total),
-                ],
-            )?;
-            if compact != 0 {
+            self.finish_counts(g, compact)?;
+            if compact {
+                let mut offsets = self.offsets.address();
                 let mut positions = self.coordinates.address();
                 g.launch(
                     &self.scatter,
@@ -418,6 +406,30 @@ impl<'a> Device<'a> {
             }
         }
         Ok(())
+    }
+
+    fn finish_counts(&self, g: &Session<'_>, compact: bool) -> Result<(), String> {
+        let mut counts = self.counts.address();
+        let mut tiles = self.tiles;
+        let mut compact = u32::from(compact);
+        let mut offsets = self.offsets.address();
+        let mut total = self.total.address();
+        // One block reduces all initialized tile counts. The offsets buffer
+        // has one element per tile and is written only for coordinate output.
+        unsafe {
+            g.launch(
+                &self.finish,
+                [1, 1, 1],
+                [TILE as u32, 1, 1],
+                &mut [
+                    ptr(&mut counts),
+                    ptr(&mut tiles),
+                    ptr(&mut compact),
+                    ptr(&mut offsets),
+                    ptr(&mut total),
+                ],
+            )
+        }
     }
 
     fn read(&self, g: &Session<'_>, output: Output) -> Result<Vec<u32>, String> {
@@ -573,48 +585,6 @@ pub fn run() -> Result<(), String> {
         "Signed i32 inclusive ranges. ((A0 AND B0) OR A1) AND NOT B1 AND region. CPU Rayon 16, medians of {TRIALS}, ms. GPU events resident and wall incl return; coordinates are sorted u32 linear indices."
     );
     with_gpu(include_str!("../../range-mask.cu"), |g| {
-        let profiles: [(&str, Bounds); 4] = [
-            ("empty", [3, 2, 6, 5, i32::MIN, i32::MAX, 0, 0]),
-            (
-                "rare",
-                [
-                    -1_037_923,
-                    1_612_399,
-                    2_145_712_137,
-                    2_147_241_123,
-                    -920_012_997,
-                    1_220_010_319,
-                    -140_032_019,
-                    -102_525_013,
-                ],
-            ),
-            (
-                "medium",
-                [
-                    -580_123_477,
-                    590_256_091,
-                    2_001_253_137,
-                    2_147_111_167,
-                    -880_092_009,
-                    1_400_124_999,
-                    -136_112_373,
-                    299_328_019,
-                ],
-            ),
-            (
-                "dense",
-                [
-                    i32::MIN,
-                    1_200_129_171,
-                    1_281_355_917,
-                    i32::MAX,
-                    -1_310_913_447,
-                    i32::MAX,
-                    -288_761_177,
-                    -97_331_929,
-                ],
-            ),
-        ];
         for n in [65_539, 1_048_589, 16_777_216, 67_108_864] {
             let field = Field::fixture(n);
             let start = Instant::now();
@@ -632,7 +602,7 @@ pub fn run() -> Result<(), String> {
                 median(pack),
                 (a.len() + b.len()) * 4
             );
-            for (name, bounds) in &profiles {
+            for (name, bounds) in &PROFILES {
                 if *name != "empty" || n == 65_539 {
                     profile(g, &device, &field, [&a, &b], &pool, name, bounds)?;
                 }
@@ -641,6 +611,49 @@ pub fn run() -> Result<(), String> {
         Ok(())
     })
 }
+
+const PROFILES: [(&str, Bounds); 4] = [
+    ("empty", [3, 2, 6, 5, i32::MIN, i32::MAX, 0, 0]),
+    (
+        "rare",
+        [
+            -1_037_923,
+            1_612_399,
+            2_145_712_137,
+            2_147_241_123,
+            -920_012_997,
+            1_220_010_319,
+            -140_032_019,
+            -102_525_013,
+        ],
+    ),
+    (
+        "medium",
+        [
+            -580_123_477,
+            590_256_091,
+            2_001_253_137,
+            2_147_111_167,
+            -880_092_009,
+            1_400_124_999,
+            -136_112_373,
+            299_328_019,
+        ],
+    ),
+    (
+        "dense",
+        [
+            i32::MIN,
+            1_200_129_171,
+            1_281_355_917,
+            i32::MAX,
+            -1_310_913_447,
+            i32::MAX,
+            -288_761_177,
+            -97_331_929,
+        ],
+    ),
+];
 
 #[cfg(test)]
 mod tests {

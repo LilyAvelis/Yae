@@ -3,11 +3,15 @@ use crate::cuda::native::{Buffer, Kernel, Session, with_gpu};
 use std::ffi::c_void;
 use std::time::Instant;
 
-pub(super) const P1: u32 = 2_013_265_921;
-pub(super) const P2: u32 = 1_811_939_329;
+use super::ntt::{P1, P2, pow_mod};
 const SHARED_TILE: u32 = 1024;
 const CARRY_TILE: u32 = 64;
 const BLOCK: u32 = 128;
+const SOURCE: &str = concat!(
+    include_str!("../../ntt-common.cuh"),
+    "\n",
+    include_str!("../../number-mul.cu")
+);
 
 macro_rules! launch {
     ($gpu:expr,$function:expr,$grid:expr,$($argument:expr),+ $(,)?) => {{
@@ -20,18 +24,8 @@ macro_rules! launch {
     }};
 }
 
-pub(super) fn pow_mod(mut base: u32, mut exponent: u32, modulus: u32) -> u32 {
-    let product = |a, b| (u64::from(a) * u64::from(b) % u64::from(modulus)) as u32;
-    let mut out = 1;
-    while exponent != 0 {
-        if exponent & 1 != 0 {
-            out = product(out, base);
-        }
-        base = product(base, base);
-        exponent >>= 1;
-    }
-    out
-}
+mod experiments;
+pub(super) use experiments::{run_carry, run_reuse};
 
 struct Kernels<'a> {
     roots: Kernel<'a>,
@@ -44,6 +38,8 @@ struct Kernels<'a> {
     carry_local: Kernel<'a>,
     carry_prefix: Kernel<'a>,
     carry_groups: Kernel<'a>,
+    carry_group_scan: Kernel<'a>,
+    carry_group_join: Kernel<'a>,
     carry_fix: Kernel<'a>,
 }
 
@@ -60,6 +56,8 @@ impl<'a> Kernels<'a> {
             carry_local: gpu.kernel(c"carry_local")?,
             carry_prefix: gpu.kernel(c"carry_prefix")?,
             carry_groups: gpu.kernel(c"carry_groups")?,
+            carry_group_scan: gpu.kernel(c"carry_group_scan")?,
+            carry_group_join: gpu.kernel(c"carry_group_join")?,
             carry_fix: gpu.kernel(c"carry_fix")?,
         })
     }
@@ -84,6 +82,51 @@ struct Product<'a> {
     bytes_b: u32,
     inv1: u32,
     inv2: u32,
+}
+
+struct CarryScan<'a> {
+    prefix: Buffer<'a, u32>,
+    tile_maxima: Buffer<'a, u32>,
+}
+
+impl<'a> CarryScan<'a> {
+    fn new(gpu: &Session<'a>, chunks: u32) -> Result<Self, String> {
+        let groups = chunks.div_ceil(BLOCK);
+        Ok(Self {
+            prefix: gpu.allocate(groups as usize)?,
+            tile_maxima: gpu.allocate(groups.div_ceil(BLOCK) as usize)?,
+        })
+    }
+
+    fn prefix(
+        &self,
+        gpu: &Session<'_>,
+        kernels: &Kernels<'_>,
+        groups: u32,
+        flags: u64,
+    ) -> Result<(), String> {
+        let grid = [groups.div_ceil(BLOCK), 1, 1];
+        let prefix = self.prefix.address();
+        let maxima = self.tile_maxima.address();
+        launch!(
+            gpu,
+            &kernels.carry_group_scan,
+            grid,
+            flags,
+            prefix,
+            maxima,
+            groups
+        )?;
+        launch!(
+            gpu,
+            &kernels.carry_group_join,
+            grid,
+            flags,
+            prefix,
+            maxima,
+            groups
+        )
+    }
 }
 
 impl<'a> Product<'a> {
@@ -157,7 +200,13 @@ impl<'a> Product<'a> {
         Ok(plan)
     }
 
-    fn compute(&self, gpu: &Session<'_>, kernels: &Kernels<'_>) -> Result<(), String> {
+    fn forward(
+        &self,
+        gpu: &Session<'_>,
+        kernels: &Kernels<'_>,
+        first: u32,
+        lanes: u32,
+    ) -> Result<(), String> {
         let n = self.n;
         let values = self.values.address();
         let roots = self.roots.address();
@@ -166,37 +215,54 @@ impl<'a> Product<'a> {
         launch!(
             gpu,
             &kernels.load,
-            [n.div_ceil(BLOCK), 4, 1],
+            [n.div_ceil(BLOCK), lanes, 1],
             self.a.address(),
             self.b.address(),
             self.bytes_a,
             self.bytes_b,
             values,
-            n
+            n,
+            first
         )?;
         let blocks = (n / 2).div_ceil(BLOCK);
         for k in 0..log {
             launch!(
                 gpu,
                 &kernels.forward,
-                [blocks, 4, 1],
+                [blocks, lanes, 1],
                 values,
                 roots,
                 n,
                 n >> (k + 1),
-                k
+                k,
+                first
             )?;
         }
         launch!(
             gpu,
             &kernels.forward_local,
-            [n / tile, 4, 1],
+            [n / tile, lanes, 1],
             values,
             roots,
             n,
             tile,
-            log
-        )?;
+            log,
+            first
+        )
+    }
+
+    fn coefficients(
+        &self,
+        gpu: &Session<'_>,
+        kernels: &Kernels<'_>,
+        square: bool,
+    ) -> Result<(), String> {
+        let n = self.n;
+        let values = self.values.address();
+        let roots = self.roots.address();
+        let tile = n.min(SHARED_TILE);
+        let log = (n / tile).ilog2();
+        let blocks = (n / 2).div_ceil(BLOCK);
         launch!(
             gpu,
             &kernels.inverse_local,
@@ -205,7 +271,8 @@ impl<'a> Product<'a> {
             roots,
             n,
             tile,
-            log
+            log,
+            u32::from(square)
         )?;
         for k in (0..log).rev() {
             launch!(
@@ -229,7 +296,15 @@ impl<'a> Product<'a> {
             self.digits,
             self.inv1,
             self.inv2
-        )?;
+        )
+    }
+
+    fn carry(
+        &self,
+        gpu: &Session<'_>,
+        kernels: &Kernels<'_>,
+        scan: Option<&CarryScan<'_>>,
+    ) -> Result<(), String> {
         let grid = [self.chunks.div_ceil(BLOCK), 1, 1];
         launch!(
             gpu,
@@ -251,13 +326,12 @@ impl<'a> Product<'a> {
             self.group_flags.address(),
             self.chunks
         )?;
-        launch!(
-            gpu,
-            &kernels.carry_groups,
-            [1, 1, 1],
-            self.group_flags.address(),
-            grid[0]
-        )?;
+        let flags = self.group_flags.address();
+        if let Some(scan) = scan {
+            scan.prefix(gpu, kernels, grid[0], flags)?;
+        } else {
+            launch!(gpu, &kernels.carry_groups, [1, 1, 1], flags, grid[0])?;
+        }
         launch!(
             gpu,
             &kernels.carry_fix,
@@ -269,6 +343,29 @@ impl<'a> Product<'a> {
             self.digits,
             self.status.address()
         )
+    }
+
+    fn compute(&self, gpu: &Session<'_>, kernels: &Kernels<'_>) -> Result<(), String> {
+        self.forward(gpu, kernels, 0, 4)?;
+        self.coefficients(gpu, kernels, false)?;
+        self.carry(gpu, kernels, None)
+    }
+
+    fn square(&self, gpu: &Session<'_>, kernels: &Kernels<'_>) -> Result<(), String> {
+        self.forward(gpu, kernels, 0, 2)?;
+        self.coefficients(gpu, kernels, true)?;
+        self.carry(gpu, kernels, None)
+    }
+
+    fn fix_right<'plan>(
+        &'plan mut self,
+        gpu: &Session<'_>,
+        kernels: &Kernels<'_>,
+        b: &[u64],
+    ) -> Result<FixedRight<'plan, 'a>, String> {
+        gpu.write(&self.b, b)?;
+        self.forward(gpu, kernels, 2, 2)?;
+        Ok(FixedRight { plan: self })
     }
 
     fn upload(&self, gpu: &Session<'_>, a: &[u64], b: &[u64]) -> Result<(), String> {
@@ -284,6 +381,18 @@ impl<'a> Product<'a> {
             return Err("exact integer multiplication differs from GMP".into());
         }
         Ok(())
+    }
+}
+
+struct FixedRight<'plan, 'context> {
+    plan: &'plan mut Product<'context>,
+}
+
+impl FixedRight<'_, '_> {
+    fn compute(&self, gpu: &Session<'_>, kernels: &Kernels<'_>) -> Result<(), String> {
+        self.plan.forward(gpu, kernels, 0, 2)?;
+        self.plan.coefficients(gpu, kernels, false)?;
+        self.plan.carry(gpu, kernels, None)
     }
 }
 
@@ -305,6 +414,13 @@ fn check_edge_cases(gpu: &Session<'_>, kernels: &Kernels<'_>, gmp: &Gmp) -> Resu
         plan.compute(gpu, kernels)?;
         plan.verify(gpu, &expected)?;
     }
+    let a = [u64::MAX, 17, u64::MAX];
+    let b = [u64::MAX; 257];
+    let expected = gmp.word_arithmetic()?.product(&a, &b);
+    let plan = Product::new(gpu, kernels, a.len(), b.len())?;
+    plan.upload(gpu, &a, &b)?;
+    plan.compute(gpu, kernels)?;
+    plan.verify(gpu, &expected)?;
     Ok(())
 }
 
@@ -333,7 +449,7 @@ fn fresh_plan_bench(
 }
 
 pub(super) fn run(gmp: &Gmp) -> Result<(), String> {
-    with_gpu(include_str!("../../number-mul.cu"), |gpu| {
+    with_gpu(SOURCE, |gpu| {
         let kernels = Kernels::new(gpu)?;
         check_edge_cases(gpu, &kernels, gmp)?;
         println!(

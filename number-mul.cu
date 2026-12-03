@@ -1,81 +1,27 @@
-constexpr unsigned P1=2013265921u, P2=1811939329u;
-constexpr unsigned TILE=1024, CARRY_TILE=64;
-
-template<unsigned P> __device__ unsigned mont(unsigned a,unsigned b) {
-    constexpr unsigned NEG_INV = P == P1 ? 0x77ffffffu : 0x6bffffffu;
-    unsigned lo=a*b;
-    unsigned q=lo*NEG_INV;
-    unsigned t=__umulhi(a,b)+__umulhi(q,P)+(lo!=0);
-    return t>=P ? t-P : t;
-}
-template<unsigned P> __device__ unsigned sum(unsigned a,unsigned b) {
-    unsigned s=a+b;
-    return s>=P ? s-P : s;
-}
-template<unsigned P> __device__ unsigned difference(unsigned a,unsigned b) {
-    return a>=b ? a-b : a+P-b;
-}
-template<unsigned P> __device__ unsigned power(unsigned a,unsigned e) {
-    unsigned value=P==P1 ? 0xffffffeu : 0x27fffffeu;
-    for (;e;e>>=1) {
-        if (e&1) value=mont<P>(value,a);
-        a=mont<P>(a,a);
-    }
-    return value;
-}
-
-template<unsigned P> __device__ void fill_roots(unsigned *roots,unsigned half,unsigned root) {
-    __shared__ unsigned scale;
-    if (threadIdx.x==0) scale=power<P>(root,blockIdx.x*blockDim.x);
-    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
-    __syncthreads();
-    if (i<half) roots[i]=mont<P>(scale,power<P>(root,threadIdx.x));
-}
-
-extern "C" __global__ void roots(unsigned *tables,unsigned half,
-                                 unsigned f1,unsigned f2,unsigned r1,unsigned r2) {
-    unsigned *out=tables+blockIdx.y*half;
-    if ((blockIdx.y&1)==0) fill_roots<P1>(out,half,blockIdx.y<2 ? f1:r1);
-    else fill_roots<P2>(out,half,blockIdx.y<2 ? f2:r2);
-}
+#ifndef YAE_NTT_COMMON
+#include "ntt-common.cuh"
+#endif
+constexpr unsigned CARRY_TILE=64;
 
 extern "C" __global__ void load_digits(const unsigned char *a,const unsigned char *b,
-                                       unsigned len_a,unsigned len_b,unsigned *values,unsigned n) {
+                                       unsigned len_a,unsigned len_b,unsigned *values,unsigned n,unsigned first) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=n) return;
-    const unsigned char *src=blockIdx.y<2 ? a:b;
-    unsigned len=blockIdx.y<2 ? len_a:len_b;
+    unsigned lane=first+blockIdx.y;
+    const unsigned char *src=lane<2 ? a:b;
+    unsigned len=lane<2 ? len_a:len_b;
     unsigned at=2*i;
     unsigned digit=at<len ? src[at]:0;
     if(at+1<len) digit|=(unsigned)src[at+1]<<8;
-    values[blockIdx.y*n+i]=(blockIdx.y&1)==0 ? mont<P1>(digit,0x45dddde3u)
+    values[lane*n+i]=(lane&1)==0 ? mont<P1>(digit,0x45dddde3u)
                                              : mont<P2>(digit,0x392f6852u);
 }
 
-template<unsigned P,bool INVERSE> __device__ void butterfly(unsigned &a,unsigned &b,unsigned w) {
-    unsigned left=a;
-    if(INVERSE) {
-        unsigned right=mont<P>(b,w);
-        a=sum<P>(left,right);
-        b=difference<P>(left,right);
-    } else {
-        unsigned right=b;
-        a=sum<P>(left,right);
-        b=mont<P>(difference<P>(left,right),w);
-    }
-}
-template<unsigned P,bool INVERSE> __device__ void global_stage(
-    unsigned *values,const unsigned *table,unsigned n,unsigned half,unsigned k) {
-    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i>=n/2) return;
-    unsigned j=i&(half-1);
-    unsigned left=2*(i-j)+j;
-    butterfly<P,INVERSE>(values[left],values[left+half],table[j<<k]);
-}
-extern "C" __global__ void forward_stage(unsigned *values,const unsigned *tw,unsigned n,unsigned h,unsigned k) {
-    unsigned *v=values+blockIdx.y*n;
-    const unsigned *table=tw+(blockIdx.y&1)*(n/2);
-    if((blockIdx.y&1)==0) global_stage<P1,false>(v,table,n,h,k);
+extern "C" __global__ void forward_stage(unsigned *values,const unsigned *tw,unsigned n,unsigned h,unsigned k,unsigned first) {
+    unsigned lane=first+blockIdx.y;
+    unsigned *v=values+lane*n;
+    const unsigned *table=tw+(lane&1)*(n/2);
+    if((lane&1)==0) global_stage<P1,false>(v,table,n,h,k);
     else global_stage<P2,false>(v,table,n,h,k);
 }
 extern "C" __global__ void inverse_stage(unsigned *values,const unsigned *tw,unsigned n,unsigned h,unsigned k) {
@@ -85,37 +31,19 @@ extern "C" __global__ void inverse_stage(unsigned *values,const unsigned *tw,uns
     else global_stage<P2,true>(v,table,n,h,k);
 }
 
-template<unsigned P,bool INVERSE> __device__ void local_stages(
-    unsigned *out,const unsigned *rhs,const unsigned *table,unsigned n,unsigned tile,unsigned stride_log) {
-    __shared__ unsigned data[TILE];
-    unsigned tile_at=blockIdx.x*tile;
-    for(unsigned i=threadIdx.x;i<tile;i+=blockDim.x) {
-        unsigned v=out[tile_at+i];
-        data[i]=INVERSE ? mont<P>(v,rhs[tile_at+i]) : v;
-    }
-    __syncthreads();
-    for(unsigned h=INVERSE ? 1:tile/2; h>0 && h<tile; h=INVERSE ? h*2:h/2) {
-        unsigned k=__clz(h)-__clz(tile/2)+stride_log;
-        for(unsigned i=threadIdx.x;i<tile/2;i+=blockDim.x) {
-            unsigned j=i&(h-1);
-            unsigned left=2*(i-j)+j;
-            butterfly<P,INVERSE>(data[left],data[left+h],table[j<<k]);
-        }
-        __syncthreads();
-    }
-    for(unsigned i=threadIdx.x;i<tile;i+=blockDim.x) out[tile_at+i]=data[i];
-}
-extern "C" __global__ void forward_local(unsigned *values,const unsigned *tw,unsigned n,unsigned tile,unsigned log) {
-    unsigned *v=values+blockIdx.y*n;
-    const unsigned *table=tw+(blockIdx.y&1)*(n/2);
-    if((blockIdx.y&1)==0) local_stages<P1,false>(v,v,table,n,tile,log);
+extern "C" __global__ void forward_local(unsigned *values,const unsigned *tw,unsigned n,unsigned tile,unsigned log,unsigned first) {
+    unsigned lane=first+blockIdx.y;
+    unsigned *v=values+lane*n;
+    const unsigned *table=tw+(lane&1)*(n/2);
+    if((lane&1)==0) local_stages<P1,false>(v,v,table,n,tile,log);
     else local_stages<P2,false>(v,v,table,n,tile,log);
 }
-extern "C" __global__ void inverse_local(unsigned *values,const unsigned *tw,unsigned n,unsigned tile,unsigned log) {
+extern "C" __global__ void inverse_local(unsigned *values,const unsigned *tw,unsigned n,unsigned tile,unsigned log,unsigned square) {
     unsigned *v=values+blockIdx.y*n;
     const unsigned *table=tw+(2+blockIdx.y)*(n/2);
-    if(blockIdx.y==0) local_stages<P1,true>(v,v+2*n,table,n,tile,log);
-    else local_stages<P2,true>(v,v+2*n,table,n,tile,log);
+    const unsigned *rhs=square ? v:v+2*n;
+    if(blockIdx.y==0) local_stages<P1,true>(v,rhs,table,n,tile,log);
+    else local_stages<P2,true>(v,rhs,table,n,tile,log);
 }
 
 extern "C" __global__ void crt(const unsigned *values,unsigned long long *coef,unsigned n,
@@ -190,6 +118,39 @@ extern "C" __global__ void carry_groups(unsigned *last_flags,unsigned groups) {
         last_flags[i]=preceding;
         preceding=max(preceding,tag);
     }
+}
+
+extern "C" __global__ void carry_group_scan(const unsigned *last_flags,unsigned *prefix,
+                                           unsigned *tile_maxima,unsigned groups) {
+    __shared__ unsigned tags[128];
+    unsigned lane=threadIdx.x;
+    unsigned i=blockIdx.x*128+lane;
+    unsigned tag=i<groups ? last_flags[i]:0;
+    tags[lane]=tag;
+    __syncthreads();
+    for(unsigned offset=1;offset<128;offset*=2) {
+        unsigned prior=lane>=offset ? tags[lane-offset]:0;
+        __syncthreads();
+        tag=max(tag,prior);
+        tags[lane]=tag;
+        __syncthreads();
+    }
+    if(i<groups) prefix[i]=lane==0 ? 0:tags[lane-1];
+    if(lane==127) tile_maxima[blockIdx.x]=tag;
+}
+
+extern "C" __global__ void carry_group_join(unsigned *last_flags,const unsigned *prefix,
+                                           const unsigned *tile_maxima,unsigned groups) {
+    __shared__ unsigned prior;
+    if(threadIdx.x==0) {
+        unsigned tag=0;
+        // The largest supported NTT has at most 64 tiles of 128 groups.
+        for(unsigned i=0;i<blockIdx.x;++i) tag=max(tag,tile_maxima[i]);
+        prior=tag;
+    }
+    __syncthreads();
+    unsigned group=blockIdx.x*128+threadIdx.x;
+    if(group<groups) last_flags[group]=max(prior,prefix[group]);
 }
 
 extern "C" __global__ void carry_fix(unsigned short *digits,const unsigned long long *tails,

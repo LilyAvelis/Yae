@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Осьминог</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #eaf0eb; color: #163435; font-size: 16px; font-family: system-ui; }
+  h1, h2, p { margin: 0; }
+  button { font-family: system-ui; }
+  .page { padding: 38px 44px 30px; }
+  .masthead { display: flex; justify-content: space-between; align-items: flex-end; margin-bottom: 20px; }
+  h1 { font-family: Georgia, serif; font-weight: normal; font-size: 55px; line-height: 64px; }
+  .subtitle { color: #4a6663; line-height: 24px; }
+  .count { background: #d3e2d4; color: #285047; border-radius: 22px; padding: 9px 16px; }
+  .workspace { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
+  .panel { padding: 18px; border: 1px solid #ccdcd5; border-radius: 22px; background: #fbfcf6; }
+  .map {
+    position: relative; overflow: hidden; height: 254px; border-radius: 14px;
+    background: linear-gradient(to bottom, #134150, #092b39); color: #f0f8e9;
+  }
+  .map.sonar { background: linear-gradient(to bottom, #19554d, #0b3436); }
+  .caption, .course { position: absolute; top: 20px; font-size: 14px; line-height: 22px; }
+  .caption { left: 22px; color: #b7d4cb; }
+  .course { right: 22px; width: 240px; text-align: right; }
+  .track { position: absolute; top: 152px; left: 89px; width: 502px; height: 2px; background: #507b7d; }
+  .echo { position: absolute; left: 26px; right: 26px; top: 53px; height: 2px; background: #315e64; }
+  .map.sonar .echo, .map.sonar .track { background: #6ea88b; }
+  .beacon {
+    position: absolute; top: 143px; width: 20px; height: 20px;
+    background: #316068; border: 2px solid #8cc2ba; border-radius: 10px;
+  }
+  .beacon.active { background: #d9ef9c; border-color: #edf8cf; }
+  .beacon.sampled { background: #6eb6a1; }
+  .dock { left: 80px; }
+  .reef { left: 220px; }
+  .cave { left: 404px; }
+  .trench { left: 580px; }
+  .legend { position: absolute; top: 174px; width: 100px; text-align: center; }
+  .legend p { color: #b7d4cb; font-size: 13px; line-height: 19px; }
+  .legend h2 { font-size: 15px; line-height: 22px; }
+  .legend-dock { left: 40px; }
+  .legend-reef { left: 180px; }
+  .legend-cave { left: 364px; }
+  .legend-trench { left: 540px; }
+  .probe {
+    position: absolute; left: 26px; top: 84px; width: 128px; height: 46px; padding: 8px 12px;
+    border: 2px solid #f4f9d1; border-radius: 23px; background: #d9ef9c; color: #183a32;
+    display: flex; align-items: center; gap: 8px;
+  }
+  .porthole { width: 17px; height: 17px; border: 3px solid #769e68; border-radius: 9px; background: #153f44; }
+  .probe p { font-size: 14px; line-height: 22px; font-weight: bold; }
+  .routes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; }
+  .actions { display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 8px; margin-top: 10px; }
+  .button {
+    height: 42px; padding: 9px; border: 1px solid #c8d8d1; border-radius: 10px;
+    background: #eef4ed; color: #1d4943; font-size: 15px; line-height: 22px; text-align: center;
+  }
+  .button.active { background: #d8ebde; border-color: #79aa96; }
+  .primary { background: #21564c; color: #f5fae7; border-color: #21564c; font-weight: bold; }
+  .report { padding: 20px; }
+  .section-title { color: #53746a; font-size: 14px; line-height: 22px; font-weight: normal; }
+  .site { font-family: Georgia, serif; font-size: 31px; line-height: 42px; font-weight: normal; }
+  .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+  .metric { padding: 10px; border-radius: 11px; background: #edf3e9; }
+  .metric p { font-size: 13px; line-height: 19px; color: #4f7065; }
+  .metric .value { font-family: Consolas, monospace; font-size: 24px; line-height: 30px; color: #173a35; }
+  .meter { height: 6px; margin-top: 12px; overflow: hidden; border-radius: 3px; background: #dce8df; }
+  .level { width: 92%; height: 6px; background: #518a72; }
+  .site-note { margin: 12px 0; min-height: 42px; color: #48665f; line-height: 21px; }
+  .sample { display: block; width: 100%; }
+  .notice { margin-top: 12px; color: #23483e; font-size: 15px; line-height: 22px; }
+  .journal { margin-top: 16px; }
+  .journal-head { display: flex; justify-content: space-between; align-items: center; }
+  .journal-title { font-family: Georgia, serif; font-size: 23px; line-height: 32px; font-weight: normal; }
+  .journal-rows { margin-top: 8px; }
+  .journal-rows.folded { display: none; }
+  .entry { display: block; padding: 7px 10px; margin-top: 5px; background: #eef3ea; border-radius: 7px; color: #35584c; line-height: 20px; }
+  .entry.empty { display: none; }
+</style>
+</head>
+<body>
+<main class="page">
+  <header class="masthead">
+    <div><h1>Осьминог</h1><p class="subtitle">Выбери участок и отправь зонд за пробой воды.</p></div>
+    <p id="count" class="count">Собрано 0 из 3 проб</p>
+  </header>
+  <div class="workspace">
+    <section class="panel">
+      <div id="map" class="map" aria-label="Карта погружения">
+        <p id="map-mode" class="caption">Карта погружения</p>
+        <p id="course" class="course">Зонд на станции</p>
+        <div class="echo"></div><div class="track"></div>
+        <div class="beacon dock"></div>
+        <div id="reef-pin" class="beacon reef active"></div>
+        <div id="cave-pin" class="beacon cave"></div>
+        <div id="trench-pin" class="beacon trench"></div>
+        <div class="legend legend-dock"><h2>Станция</h2><p>0 м</p></div>
+        <div class="legend legend-reef"><h2>Риф</h2><p>38 м</p></div>
+        <div class="legend legend-cave"><h2>Грот</h2><p>108 м</p></div>
+        <div class="legend legend-trench"><h2>Впадина</h2><p>214 м</p></div>
+        <article id="probe" class="probe" data-yae-animate><div class="porthole"></div><p>Зонд</p></article>
+      </div>
+      <div class="routes" aria-label="Участки">
+        <button id="reef" class="button active" type="button">Риф</button>
+        <button id="cave" class="button" type="button">Грот</button>
+        <button id="trench" class="button" type="button">Впадина</button>
+      </div>
+      <div class="actions">
+        <button id="launch" class="button primary" type="button">Погрузиться</button>
+        <button id="dock" class="button" type="button">На станцию</button>
+        <button id="sonar" class="button" type="button">Включить сонар</button>
+      </div>
+    </section>
+    <section class="panel report">
+      <p class="section-title">Выбранный участок</p>
+      <h2 id="site" class="site">Риф</h2>
+      <div class="metrics">
+        <div class="metric"><p>Глубина</p><p id="depth" class="value">38 м</p></div>
+        <div class="metric"><p>Сигнал</p><p id="signal" class="value">92%</p></div>
+      </div>
+      <div class="meter"><div id="signal-bar" class="level"></div></div>
+      <p id="site-note" class="site-note">Здесь растут губки и проходит тёплое течение.</p>
+      <button id="sample" class="button primary sample" type="button">Взять пробу</button>
+      <p id="notice" class="notice">Возьми пробу, когда зонд остановится у участка.</p>
+    </section>
+  </div>
+  <section class="panel journal">
+    <header class="journal-head">
+      <h2 class="journal-title">Журнал проб</h2>
+      <button id="toggle-journal" class="button" type="button">Свернуть</button>
+    </header>
+    <div id="journal" class="journal-rows">
+      <p id="log-0" class="entry">Здесь появятся пробы с каждого участка.</p>
+      <p id="log-1" class="entry empty"></p>
+      <p id="log-2" class="entry empty"></p>
+    </div>
+  </section>
+</main>
+<script>
+  const byId = id => document.getElementById(id);
+  const sites = [
+    { id: "reef", name: "Риф", x: 140, depth: 38, signal: 92,
+      note: "Здесь растут губки и проходит тёплое течение.", sample: "тёплая вода, следы планктона" },
+    { id: "cave", name: "Грот", x: 324, depth: 108, signal: 76,
+      note: "У входа в грот течение стихает, а сигнал слабеет.", sample: "прохладная вода, мелкий известняк" },
+    { id: "trench", name: "Впадина", x: 500, depth: 214, signal: 51,
+      note: "У дна темно. Сонар показывает дальнюю кромку впадины.", sample: "холодная вода, минеральная взвесь" },
+  ];
+  const dock = { id: "dock", name: "Станция", x: 0 };
+  const probe = byId("probe");
+  const collected = new Set();
+  const journal = [];
+  let destination = sites[0];
+  let flight = { from: 0, target: dock, start: 0, duration: 1 };
+  let sonar = false;
+  let expanded = true;
+  let queued = false;
+  let notice = "Возьми пробу, когда зонд остановится у участка.";
+
+  function setClass(id, name, on) {
+    const classes = byId(id).classList;
+    if (on) classes.add(name);
+    else classes.remove(name);
+  }
+
+  function refresh() {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => {
+      queued = false;
+      for (const site of sites) {
+        setClass(site.id, "active", site === destination);
+        setClass(site.id + "-pin", "active", site === destination);
+        setClass(site.id + "-pin", "sampled", collected.has(site.id));
+      }
+      byId("site").textContent = destination.name;
+      byId("depth").textContent = destination.depth + " м";
+      byId("signal").textContent = destination.signal + "%";
+      byId("signal-bar").style.width = destination.signal + "%";
+      byId("site-note").textContent = destination.note;
+      byId("notice").textContent = notice;
+      byId("course").textContent = flight.target === dock
+        ? (flight.start === 0 && flight.from === 0 ? "Зонд на станции" : "Курс на станцию")
+        : "Курс: " + flight.target.name;
+      setClass("map", "sonar", sonar);
+      setClass("sonar", "active", sonar);
+      byId("map-mode").textContent = sonar ? "Сонар включён" : "Карта погружения";
+      byId("sonar").textContent = sonar ? "Выключить сонар" : "Включить сонар";
+      byId("count").textContent = "Собрано " + collected.size + " из " + sites.length + " проб";
+      setClass("journal", "folded", !expanded);
+      byId("toggle-journal").textContent = expanded ? "Свернуть" : "Развернуть";
+      for (let i = 0; i < sites.length; i++) {
+        const entry = journal[i] || (i === 0 ? "Здесь появятся пробы с каждого участка." : "");
+        byId("log-" + i).textContent = entry;
+        setClass("log-" + i, "empty", !entry);
+      }
+    });
+  }
+
+  function steer(target) {
+    const time = performance.now();
+    if (target === flight.target) return;
+    const progress = Math.min(1, (time - flight.start) / flight.duration);
+    const distance = flight.target.x - flight.from;
+    const from = flight.from + Math.sign(distance) * Math.round(Math.abs(distance) * progress);
+    const duration = Math.max(480, Math.abs(target.x - from) * 3);
+    flight = { from, target, start: time, duration };
+    probe.animate(
+      [{ transform: "translateX(" + from + "px)" }, { transform: "translateX(" + target.x + "px)" }],
+      { duration, easing: "linear", fill: "forwards" },
+    );
+    notice = target === dock ? "По возвращении выбери новый участок." : "Возьми пробу, когда зонд остановится у участка.";
+    refresh();
+  }
+
+  for (const site of sites) {
+    byId(site.id).addEventListener("click", () => {
+      destination = site;
+      refresh();
+    });
+  }
+  byId("launch").addEventListener("click", () => steer(destination));
+  byId("dock").addEventListener("click", () => steer(dock));
+  byId("sonar").addEventListener("click", () => {
+    sonar = !sonar;
+    refresh();
+  });
+  byId("toggle-journal").addEventListener("click", () => {
+    expanded = !expanded;
+    refresh();
+  });
+  byId("sample").addEventListener("click", () => {
+    const { target, start, duration } = flight;
+    if (target === dock) {
+      notice = "Отправь зонд к одному из участков.";
+    } else if (target !== destination) {
+      notice = "Направь зонд к выбранному участку.";
+    } else if (performance.now() - start < duration) {
+      notice = "Зонд ещё в пути. Дождись его остановки.";
+    } else if (collected.has(target.id)) {
+      notice = "Проба с этого участка уже в журнале.";
+    } else {
+      Promise.resolve().then(() => {
+        collected.add(target.id);
+        journal.unshift(target.name + ", " + target.depth + " м — " + target.sample + ".");
+        notice = collected.size === sites.length ? "Все три пробы собраны." : "Проба добавлена в журнал.";
+        refresh();
+      });
+      return;
+    }
+    refresh();
+  });
+</script>
+</body>
+</html>

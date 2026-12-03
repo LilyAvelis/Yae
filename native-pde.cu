@@ -93,6 +93,19 @@ extern "C" __global__ void residual_norm(const float *u, const float *f, double 
     if (thread == 0) partials[blockIdx.x] = sums[0];
 }
 
+extern "C" __global__ void residual_norm_finish(const double *partials, unsigned count, double *total) {
+    // The host launches one block, and the first stage returns <=128 values.
+    __shared__ double sums[128];
+    unsigned i=threadIdx.x;
+    sums[i]=i<count ? partials[i]:0.0;
+    __syncthreads();
+    for (unsigned step=blockDim.x/2;step;step/=2) {
+        if (i<step) sums[i]+=sums[i+step];
+        __syncthreads();
+    }
+    if (i==0) *total=sums[0];
+}
+
 extern "C" __global__ void restrict_residual(const float *fine, float *coarse, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n*n) return;

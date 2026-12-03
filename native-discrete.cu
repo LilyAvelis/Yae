@@ -187,3 +187,55 @@ extern "C" __global__ void mark_composite(
         output[index(word, pitch)] = mask;
     }
 }
+// Only words up to each job's prefix-sum bound are live. Both ping-pong
+// buffers start zeroed, and newly exposed source words are treated as zero.
+extern "C" __global__ void shift_or_active(
+    const Word* source, Word* next, const Word* weights, const Word* bounds,
+    Word words, Word pitch, Word span, Word rounds, Word round, Word bits,
+    Word jobs, Word launch_words
+) {
+    const Word item=global_thread();
+    if(item>=launch_words*jobs)return;
+    const Word job=item/launch_words, word=item%launch_words;
+    const Word at=(job*rounds+round)*2u;
+    const Word previous=bounds[at], active=bounds[at+1u];
+    if(word>=active)return;
+    const Word offset=job*span;
+    const Word shift=weights[job*rounds+round];
+    const Word skip=shift/32u, remainder=shift%32u;
+    Word value=word<previous?source[offset+index(word,pitch)]:0u;
+    if(word>=skip) {
+        const Word base=word-skip;
+        if(base<previous)value|=source[offset+index(base,pitch)]<<remainder;
+        if(base && remainder && base-1u<previous)
+            value|=source[offset+index(base-1u,pitch)]>>(32u-remainder);
+    }
+    if(word==words-1u && bits%32u)value&=(1u<<(bits%32u))-1u;
+    next[offset+index(word,pitch)]=value;
+}
+// Batch the independent forward transforms into one launch per stage.
+extern "C" __global__ void ntt_reorder_pair(
+    const Word* a, const Word* b, Word* out_a, Word* out_b,
+    Word n, Word log_n, Word pitch
+) {
+    const Word i=global_thread();
+    if(i>=n)return;
+    const Word reversed=log_n ? __brev(i)>>(32-log_n) : 0;
+    const Word* source=blockIdx.y ? b : a;
+    Word* target=blockIdx.y ? out_b : out_a;
+    target[index(i,pitch)]=source[index(reversed,pitch)];
+}
+extern "C" __global__ void ntt_stage_pair(
+    Word* a, Word* b, const Word* roots, Word n, Word half, Word pitch
+) {
+    const Word i=global_thread();
+    if(i>=n/2)return;
+    Word* values=blockIdx.y ? b : a;
+    const Word offset=i%half, j=i/half*(2*half)+offset;
+    const Word x=index(j,pitch), y=index(j+half,pitch);
+    const Word left=values[x];
+    const Word right=static_cast<Wide>(values[y])*roots[offset*(n/(2*half))]%MOD;
+    const Word sum=left+right;
+    values[x]=sum>=MOD?sum-MOD:sum;
+    values[y]=left>=right?left-right:left+MOD-right;
+}

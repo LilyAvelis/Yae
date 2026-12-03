@@ -425,6 +425,7 @@ fn poisson_device(
     n: usize,
     rhs: &[f32],
     rhs_norm: f64,
+    device_finish: bool,
 ) -> Result<DevicePoisson, String> {
     let begin = Instant::now();
     let solver = Multigrid {
@@ -436,10 +437,13 @@ fn poisson_device(
         prolongate: gpu.kernel(c"prolongate")?,
     };
     let residual_norm = gpu.kernel(c"residual_norm")?;
+    let final_norm = gpu.kernel(c"residual_norm_finish")?;
     let blocks = (n * n).div_ceil(128).min(128);
     let partials = gpu.allocate::<f64>(blocks)?;
+    let scalar = gpu.allocate::<f64>(1)?;
+    let mut host_partials = vec![0.0; if device_finish { 1 } else { blocks }];
     let mut levels = Vec::new();
-    let mut bytes = blocks * size_of::<f64>();
+    let mut bytes = (blocks + 1) * size_of::<f64>();
     for width in sizes(n) {
         let fine = levels.is_empty();
         levels.push(Level {
@@ -472,11 +476,31 @@ fn poisson_device(
             partials.address(),
             n as i32
         )?;
-        let partials_host = gpu.download(&partials)?;
-        let residual = partials_host.iter().sum::<f64>().sqrt() / rhs_norm;
+        if device_finish {
+            launch!(
+                gpu,
+                final_norm,
+                128,
+                partials.address(),
+                blocks as i32,
+                scalar.address()
+            )?;
+            gpu.download_into(&scalar, &mut host_partials)?;
+        } else {
+            gpu.download_into(&partials, &mut host_partials)?;
+        }
+        let residual = host_partials.iter().sum::<f64>().sqrt() / rhs_norm;
         if residual <= POISSON_STOP {
             let result = gpu.download(&levels[0].u)?;
             let warm_ms = milliseconds(begin);
+            if device_finish {
+                return Ok((
+                    result,
+                    PoissonStats { cycles, residual },
+                    [warm_ms, 0.0],
+                    bytes,
+                ));
+            }
             gpu.write(&levels[0].u, &zero)?;
             let begin = Instant::now();
             for _ in 0..cycles {
@@ -511,6 +535,8 @@ fn poisson_scale(gpu: &Session<'_>, pool: &rayon::ThreadPool) -> Result<(), Stri
             .sum::<f64>()
             .sqrt();
         let mut times = ScaleTimes::default();
+        let mut scalar_times = Timings::default();
+        let mut final_reduction_difference = 0.0f64;
         let mut statistics = [PoissonStats {
             cycles: 0,
             residual: 0.0,
@@ -529,10 +555,28 @@ fn poisson_scale(gpu: &Session<'_>, pool: &rayon::ThreadPool) -> Result<(), Stri
                     return Err("scaled Poisson serial/Rayon mismatch".into());
                 }
             }
-            let (gpu_result, device, [warm, resident], memory) =
-                poisson_device(gpu, n, &rhs, rhs_norm)?;
+            let solve = |device_finish| poisson_device(gpu, n, &rhs, rhs_norm, device_finish);
+            let (with_partials, with_scalar) = if trial % 2 == 0 {
+                (solve(false)?, solve(true)?)
+            } else {
+                let scalar_first = solve(true)?;
+                (solve(false)?, scalar_first)
+            };
+            let (gpu_result, device, [warm, resident], memory) = with_partials;
+            let (scalar_result, scalar_stats, [scalar_warm, _], _) = with_scalar;
             times.warm.add(trial, warm);
             times.resident.add(trial, resident);
+            scalar_times.add(trial, scalar_warm);
+            if gpu_result != scalar_result || device.cycles != scalar_stats.cycles {
+                return Err("Poisson residual reductions changed the accepted GPU solution".into());
+            }
+            let reduction_difference = (device.residual - scalar_stats.residual).abs();
+            expect(
+                "Poisson host/GPU final residual reduction",
+                reduction_difference,
+                1e-10,
+            )?;
+            final_reduction_difference = final_reduction_difference.max(reduction_difference);
             let checked = cpu_residual(n, &gpu_result, &rhs, rhs_norm, false);
             expect(
                 "scaled Poisson device reduction vs independent CPU residual",
@@ -561,6 +605,13 @@ fn poisson_scale(gpu: &Session<'_>, pool: &rayon::ThreadPool) -> Result<(), Stri
             device.residual,
             errors[0],
             errors[1]
+        );
+        let partial_bytes = (n * n).div_ceil(128).min(128) * size_of::<f64>();
+        println!(
+            "Poisson residual A/B n={n} cycles={} warm host final sum {} ms ({partial_bytes} B/check) vs GPU final sum {} ms (8 B/check); residual difference {final_reduction_difference:.3e}; full solutions bitwise equal",
+            device.cycles,
+            times.warm.stats(),
+            scalar_times.stats()
         );
     }
     Ok(())
@@ -710,12 +761,27 @@ fn mac_scale(gpu: &Session<'_>, pool: &rayon::ThreadPool) -> Result<(), String> 
     Ok(())
 }
 
-pub(super) fn run(gpu: &Session<'_>) -> Result<(), String> {
+fn thread_pool() -> Result<rayon::ThreadPool, String> {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(16));
-    let pool = rayon::ThreadPoolBuilder::new()
+    rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+}
+
+pub(super) fn poisson(gpu: &Session<'_>) -> Result<(), String> {
+    let pool = thread_pool()?;
+    println!(
+        "Poisson residual A/B. Same V-cycle, FP64 norm and stopping rule. CPU baselines include a {}-thread Rayon pool for large levels. GPU warm includes allocation, RHS upload, checks and full-field return. Median [min, max] of {} measurements after one warm-up.",
+        pool.current_num_threads(),
+        TRIALS
+    );
+    poisson_scale(gpu, &pool)
+}
+
+pub(super) fn run(gpu: &Session<'_>) -> Result<(), String> {
+    let pool = thread_pool()?;
+    let threads = pool.current_num_threads();
     println!(
         "PDE scale timings in ms, median [min, max] of 3 runs after one warm-up. CPU FP32 serial and for wave, Gray–Scott, and MAC an initialized Rayon pool with {threads} threads. Poisson also uses that pool on levels with n≥257. Yae uses the ordinary CUDA representation; flat FP32 packing/unpacking are identity. Warm reuses the CUDA module/context and includes kernel lookup, allocation, H2D, compute, D2H and output. Resident includes kernel execution, host dispatch, and synchronization. Poisson warm uses the same relative residual check each cycle, with FP64 sums and at most 128 FP64 GPU summaries copied per cycle, then returns the full solution once. Its resident column replays the accepted cycles without checks."
     );

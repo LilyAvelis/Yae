@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fieldbook Release Notes</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; color: #263d32; background: #ecebdc; font-family: "Segoe UI", system-ui; font-size: 16px; }
+  h1, h2, h3, p { margin: 0; }
+  .layout { padding: 44px; display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 22px; }
+  .side { display: flex; flex-direction: column; gap: 14px; }
+  .side > div { background: #dce5d6; border-radius: 14px; padding: 16px; }
+  .side .selected { color: #f6f7ed; background: #325245; }
+  .main { display: flex; flex-direction: column; gap: 18px; }
+  .hero, .panel { padding: 24px; background: #faf8ef; border: 1px solid #ced5c7; border-radius: 18px; }
+  .hero { border-width: 2px; padding: 28px; }
+  .subtitle { color: #536959; font-size: 14px; }
+  h1 { font-family: Georgia, serif; font-size: 34px; line-height: 50px; }
+  h2 { font-size: 22px; line-height: 34px; }
+  h3 { font-size: 17px; line-height: 26px; }
+  p { color: #495f51; line-height: 25px; }
+  .tags { display: flex; flex-wrap: wrap; gap: 8px; max-width: 450px; margin-top: 14px; }
+  .tag { padding: 5px 12px; border-radius: 16px; background: #e4ecde; color: #314e41; }
+  .items { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 10px; }
+  .item { padding: 16px; background: #eff0e2; border-radius: 12px; }
+  .item p { margin-top: 4px; }
+  .window { height: 78px; overflow: hidden; background: #d8e6d9; margin-top: 14px; border-radius: 10px; }
+  .marker { height: 42px; padding: 8px 16px; background: #c6dcc9; }
+  .marker.alt { background: #e0ead8; }
+  .footer { padding: 16px; border: 1px solid #ced5c7; border-radius: 12px; }
+  .side .selected { background: #294d3f; }
+</style>
+</head>
+<body>
+<div class="layout">
+  <aside class="side">
+    <div><h2>Fieldbook</h2><p>Release archive</p></div>
+    <div class="selected">November edition</div>
+    <div>October edition</div>
+    <div>September edition</div>
+  </aside>
+  <main class="main">
+    <header class="hero">
+      <div class="subtitle">RELEASE 08 / NOVEMBER</div>
+      <h1>Notes from the field</h1>
+      <p>Updates to the tools our survey teams use to assemble a record of each visit.</p>
+      <div class="tags">
+        <span class="tag">Offline drafts</span>
+        <span class="tag">Clearer transcripts</span>
+        <span class="tag">Route summaries</span>
+        <span class="tag" style="background-color: #dfd6ae">New in this edition</span>
+      </div>
+    </header>
+    <section class="panel">
+      <h2>Changes in this release</h2>
+      <div class="items">
+        <article class="item"><h3>Offline drafts</h3><p>Take notes while disconnected. Each draft stays with the visit so you can pick up where you left off.</p></article>
+        <article class="item"><h3>Search transcripts</h3><p>Jump to a recorded observation by searching its title, site code, or a few words from your notes.</p></article>
+        <article class="item"><h3>Route summaries</h3><p>Group visits by route and scan the weather and access notes before the next departure.</p></article>
+        <article class="item"><h3>Visit history</h3><p>Review earlier entries alongside the current visit to see what the team has already checked.</p></article>
+      </div>
+    </section>
+    <section class="panel">
+      <h2>Transcript preview</h2>
+      <p>This panel shows the first part of the survey log.</p>
+      <div class="window">
+        <div class="marker">07:20 / Departed from the west shelter</div>
+        <div class="marker alt">07:56 / Checked the ridge trail marker</div>
+        <div class="marker">08:29 / Recorded an observation by the creek</div>
+      </div>
+    </section>
+    <footer class="footer"><p>The next edition will include the winter routes.</p></footer>
+  </main>
+</div>
+</body>
+</html>

@@ -471,7 +471,11 @@ fn bellman_ford_cases(g: &Session<'_>) -> Result<(), String> {
 #[path = "graph_scale.rs"]
 mod graph_scale;
 pub(super) use graph_scale::graph as index_fixture;
+pub(super) use graph_scale::method_experiment;
 pub use graph_scale::overlay;
+pub(super) use graph_scale::ring_experiment;
+pub(super) use graph_scale::round_experiment;
+pub(super) use graph_scale::validate_on_device;
 pub fn scale() -> Result<(), String> {
     graph_scale::scale()
 }

@@ -19,13 +19,13 @@ __device__ Word compare_bit(Word state, Word plane, Word limit, unsigned bit) {
     return (limit & (1u << bit)) ? (~plane | state) : (~plane & state);
 }
 
-extern "C" __global__ void make_ranges(const Word* a, const Word* b, unsigned words, unsigned n,
-                                      const int* bounds, Word* output) {
-    unsigned w = blockIdx.x * blockDim.x + threadIdx.x;
-    if (w >= words) return;
-    unsigned col = blockIdx.y;
-    const Word* plane = (col == 0 ? a : b) + (w / tile) * 32 * tile + w % tile;
-    const int* limits = bounds + col * 4;
+struct RangePair {
+    Word first;
+    Word second;
+};
+
+__device__ RangePair evaluate_ranges(const Word* index, unsigned w, const int* limits) {
+    const Word* plane = index + (w / tile) * 32 * tile + w % tile;
     Word low0 = Word(limits[0]) ^ 0x80000000u, hi0 = Word(limits[1]) ^ 0x80000000u;
     Word low1 = Word(limits[2]) ^ 0x80000000u, hi1 = Word(limits[3]) ^ 0x80000000u;
     Word lt0 = 0, le0 = ~0u, lt1 = 0, le1 = ~0u;
@@ -36,9 +36,26 @@ extern "C" __global__ void make_ranges(const Word* a, const Word* b, unsigned wo
         lt1 = compare_bit(lt1, column, low1, bit);
         le1 = compare_bit(le1, column, hi1, bit);
     }
-    Word valid = (w + 1 == words && n % 32) ? (1u << (n % 32)) - 1 : ~0u;
-    output[(2 * col) * words + w] = ~lt0 & le0 & valid;
-    output[(2 * col + 1) * words + w] = ~lt1 & le1 & valid;
+    return {~lt0 & le0, ~lt1 & le1};
+}
+
+__device__ Word valid_bits(unsigned w, unsigned words, unsigned n) {
+    return (w + 1 == words && n % 32) ? (1u << (n % 32)) - 1 : ~0u;
+}
+
+__device__ Word combine(Word a0, Word a1, Word b0, Word b1, Word region) {
+    return ((a0 & b0) | a1) & ~b1 & region;
+}
+
+extern "C" __global__ void make_ranges(const Word* a, const Word* b, unsigned words, unsigned n,
+                                      const int* bounds, Word* output) {
+    unsigned w = blockIdx.x * blockDim.x + threadIdx.x;
+    if (w >= words) return;
+    unsigned col = blockIdx.y;
+    RangePair ranges = evaluate_ranges(col == 0 ? a : b, w, bounds + col * 4);
+    Word valid = valid_bits(w, words, n);
+    output[(2 * col) * words + w] = ranges.first & valid;
+    output[(2 * col + 1) * words + w] = ranges.second & valid;
 }
 
 extern "C" __global__ void combine_ranges(const Word* ranges, const Word* region,
@@ -47,7 +64,7 @@ extern "C" __global__ void combine_ranges(const Word* ranges, const Word* region
     if (i >= words) return;
     Word a = ranges[i], b = ranges[words + i];
     Word c = ranges[words * 2 + i], d = ranges[words * 3 + i];
-    output[i] = ((a & c) | b) & ~d & region[i];
+    output[i] = combine(a, b, c, d, region[i]);
 }
 
 __device__ bool in_range(int value, const int* bound) {
@@ -88,6 +105,23 @@ __device__ unsigned block_prefix(unsigned value) {
 extern "C" __global__ void count_tiles(const Word* mask, unsigned words, unsigned* counts) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned hits = i < words ? __popc(mask[i]) : 0;
+    unsigned prefix = block_prefix(hits);
+    if (threadIdx.x == 255) counts[blockIdx.x] = prefix + hits;
+}
+
+// Evaluate both columns and count directly from registers. Only tile counts
+// leave this kernel. The final reduction is shared with the staged path.
+extern "C" __global__ void count_ranges_fused(const Word* a, const Word* b, const Word* region,
+                                             const int* bounds, unsigned words, unsigned n,
+                                             unsigned* counts) {
+    unsigned w = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned hits = 0;
+    if (w < words) {
+        RangePair x = evaluate_ranges(a, w, bounds);
+        RangePair y = evaluate_ranges(b, w, bounds + 4);
+        Word mask = combine(x.first, x.second, y.first, y.second, region[w]);
+        hits = __popc(mask & valid_bits(w, words, n));
+    }
     unsigned prefix = block_prefix(hits);
     if (threadIdx.x == 255) counts[blockIdx.x] = prefix + hits;
 }

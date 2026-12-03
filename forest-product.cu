@@ -135,3 +135,45 @@ extern "C" __global__ void forest_product_output(
     }
     out[i]=value;
 }
+
+__device__ __forceinline__ unsigned forest_product_word(const unsigned *digits,
+        unsigned length, unsigned word) {
+    if (length==0) return word==0; // The empty product is one.
+    unsigned index=2*word;
+    if (index>=length) return 0;
+    unsigned value=digits[index];
+    if (index+1<length) value|=digits[index+1]<<16;
+    return value;
+}
+
+// Convert the odd product to u32 limbs and restore 2^e in the same output pass.
+extern "C" __global__ void forest_product_output_shifted(
+        const unsigned *values, const unsigned *lengths, const unsigned *scratch_status,
+        unsigned leafcap, unsigned *out, unsigned capacity, unsigned *meta, unsigned batch,
+        const unsigned *exponents, unsigned n) {
+    if (!capacity) return;
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    unsigned forest=i/capacity;
+    if (forest>=batch) return;
+    unsigned word=i%capacity;
+    unsigned length=lengths[(unsigned long long)forest*leafcap];
+    unsigned status=scratch_status[forest];
+    unsigned shift=n>=2 ? exponents[(unsigned long long)forest*(n+1ull)+2]:0;
+    unsigned whole=shift/32, bits=shift%32;
+    unsigned used=length ? (length+1)/2:1;
+    const unsigned *digits=values+(unsigned long long)forest*2*leafcap;
+    unsigned long long total=(unsigned long long)whole+used;
+    if (!status && bits && (forest_product_word(digits,length,used-1)>>(32-bits))) ++total;
+    if (!status && total>capacity) status=PRODUCT_CAPACITY;
+    if (word==0) {
+        meta[2ull*forest]=status ? 0:(unsigned)total;
+        meta[2ull*forest+1]=status;
+    }
+    unsigned value=0;
+    if (!status && word>=whole && word<total) {
+        unsigned source=word-whole;
+        value=forest_product_word(digits,length,source)<<bits;
+        if (bits && source) value|=forest_product_word(digits,length,source-1)>>(32-bits);
+    }
+    out[i]=value;
+}

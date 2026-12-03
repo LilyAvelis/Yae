@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>North Pier Observatory</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #eaf0f3; color: #173247; font-size: 15px; font-family: "Segoe UI", system-ui; }
+  h1, h2, h3, p { margin: 0; }
+  .page { padding: 48px; display: flex; flex-direction: column; gap: 24px; }
+  .hero {
+    display: flex; justify-content: space-between; align-items: flex-end; gap: 24px;
+    background: linear-gradient(to bottom, #16314c, #204762); color: #f5fbff;
+    border-radius: 22px; padding: 32px;
+  }
+  .eyebrow { color: #9de1d6; font-size: 13px; letter-spacing: 1px; }
+  h1 { font-size: 38px; line-height: 48px; }
+  .hero p { color: #cde2ec; line-height: 24px; }
+  .pill { padding: 8px 14px; border-radius: 18px; background: #d3efe9; color: #245c53; }
+  .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+  .card { padding: 20px; background: #ffffff; border: 1px solid #d5e0e6; border-radius: 16px; }
+  .muted, .card p { color: #526e82; line-height: 24px; }
+  .metric { font-family: Consolas, monospace; font-size: 28px; line-height: 38px; }
+  h2 { font-size: 21px; line-height: 29px; }
+  h3 { font-size: 18px; line-height: 26px; }
+  .split { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
+  .chart {
+    display: flex; align-items: flex-end; justify-content: space-between; gap: 12px;
+    height: 148px; margin-top: 16px; padding: 16px; border-radius: 12px;
+    background: #edf5f7;
+  }
+  .bar { width: 10%; background: #469395; border-radius: 5px; }
+  .bar.peak { background: #236871; }
+  .timeline { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+  .timeline .event { background: #edf5f7; border-radius: 10px; padding: 10px 12px; }
+  .timeline .event p { font-size: 13px; line-height: 19px; }
+  .legend { display: flex; gap: 16px; margin-top: 10px; color: #526e82; font-size: 13px; }
+  .legend p { width: 24%; }
+  .notes { display: flex; flex-direction: column; gap: 12px; }
+  .note { border: 1px solid #d5e0e6; background: #f5fafb; padding: 14px; border-radius: 10px; }
+</style>
+</head>
+<body>
+<main class="page">
+  <header class="hero">
+    <div>
+      <div class="eyebrow">COASTAL FIELD STATION / 07</div>
+      <h1>North Pier Observatory</h1>
+      <p>Tide, wind and visibility readings for the eastern breakwater.</p>
+    </div>
+    <div class="pill">Station online</div>
+  </header>
+  <section class="stats">
+    <article class="card"><p>Water level</p><div class="metric">1.82 m</div><p>Rising toward high tide</p></article>
+    <article class="card"><p>Wind speed</p><div class="metric">16 kt</div><p>North northeast</p></article>
+    <article class="card"><p>Visibility</p><div class="metric">8.4 km</div><p>Clear beyond the headland</p></article>
+  </section>
+  <section class="split">
+    <article class="card">
+      <h2>Water level</h2>
+      <p>Observation series, 04:00 to 16:00</p>
+      <div class="chart">
+        <div class="bar" style="height: 32%"></div><div class="bar" style="height: 45%"></div>
+        <div class="bar" style="height: 63%"></div><div class="bar" style="height: 86%"></div>
+        <div class="bar peak" style="height: 98%"></div><div class="bar" style="height: 81%"></div>
+        <div class="bar" style="height: 62%"></div><div class="bar" style="height: 45%"></div>
+      </div>
+      <div class="legend"><p>04:00</p><p>08:00</p><p>12:00</p><p>16:00</p></div>
+    </article>
+    <aside class="card">
+      <h2>Station log</h2>
+      <div class="timeline">
+        <div class="event"><h3>Sensor check</h3><p>08:10 / All instruments reporting</p></div>
+        <div class="event"><h3>Midday reading</h3><p>12:00 / Manual gauge confirmed</p></div>
+        <div class="event"><h3>Shift handoff</h3><p>16:20 / Notes archived</p></div>
+      </div>
+    </aside>
+  </section>
+  <section class="card notes">
+    <h2>Field notes</h2>
+    <article class="note"><h3>Morning round</h3><p>The crew inspected the tide gauge at the foot of the east stair. A thin band of foam marked the previous high-water line.</p></article>
+    <article class="note"><h3>Afternoon round</h3><p>The fog cleared around noon. Visibility remained steady across the outer marker buoys throughout the afternoon.</p></article>
+    <article class="note"><h3>Next observation</h3><p>Read the manual gauge again after sunset and compare the result with the station record.</p></article>
+  </section>
+</main>
+</body>
+</html>

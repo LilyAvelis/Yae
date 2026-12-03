@@ -60,24 +60,31 @@ extern "C" __global__ void scale_common(const unsigned long long* rows,
 }
 
 // The scaling fixtures are undirected, so a vertex row lists its incoming neighbors.
+__device__ unsigned relax_distance(const unsigned long long* rows, const unsigned* prev,
+                                   unsigned v, unsigned words, bool weighted) {
+    unsigned best = prev[v];
+    if (!weighted && best != 0xffffffffu) return best;
+    for (unsigned k = 0; k < words; ++k) {
+        unsigned long long neighbors = rows[v * words + k];
+        while (neighbors) {
+            unsigned u = k * 64 + __ffsll(neighbors) - 1;
+            neighbors &= neighbors - 1;
+            if (prev[u] == 0xffffffffu) continue;
+            unsigned length = weighted ? (u + v) % 3 + 1 : 1;
+            best = min(best, prev[u] + length);
+        }
+    }
+    return best;
+}
+
 extern "C" __global__ void scale_bfs(const unsigned long long* rows, const unsigned* prev,
                                    unsigned* next, unsigned n, unsigned words,
                                    unsigned* changed) {
     unsigned v = blockIdx.x * blockDim.x + threadIdx.x;
     if (v >= n) return;
-    unsigned best = prev[v];
-    if (best == 0xffffffffu) {
-        for (unsigned k = 0; k < words; ++k) {
-            unsigned long long neighbors = rows[v * words + k];
-            while (neighbors) {
-                unsigned u = k * 64 + __ffsll(neighbors) - 1;
-                neighbors &= neighbors - 1;
-                if (prev[u] != 0xffffffffu && prev[u] + 1 < best) best = prev[u] + 1;
-            }
-        }
-    }
+    unsigned best = relax_distance(rows, prev, v, words, false);
     next[v] = best;
-    if (best != prev[v]) atomicExch(changed, 1u);
+    if (changed && best != prev[v]) atomicExch(changed, 1u);
 }
 
 extern "C" __global__ void scale_diff(const unsigned long long* a,
@@ -111,19 +118,69 @@ extern "C" __global__ void scale_path(const unsigned long long* rows, const unsi
                                     unsigned* changed) {
     unsigned v = blockIdx.x * blockDim.x + threadIdx.x;
     if (v >= n) return;
-    unsigned best = prev[v];
-    for (unsigned k = 0; k < words; ++k) {
-        unsigned long long neighbors = rows[v * words + k];
-        while (neighbors) {
-            unsigned u = k * 64 + __ffsll(neighbors) - 1;
-            neighbors &= neighbors - 1;
-            if (prev[u] == 0xffffffffu) continue;
-            unsigned candidate = prev[u] + (u + v) % 3 + 1;
-            if (candidate < best) best = candidate;
-        }
-    }
+    unsigned best = relax_distance(rows, prev, v, words, true);
     next[v] = best;
-    if (best != prev[v]) atomicExch(changed, 1u);
+    if (changed && best != prev[v]) atomicExch(changed, 1u);
+}
+
+// Each source owns a CTA and all of its state fits in shared memory.
+extern "C" __global__ void resident_distances(const unsigned long long* rows,
+                                            const unsigned* sources, unsigned n, unsigned words,
+                                            unsigned weighted, unsigned* output) {
+    __shared__ unsigned first[1024], second[1024];
+    unsigned* current = first;
+    unsigned* next = second;
+    unsigned source = sources[blockIdx.x];
+    for (unsigned v = threadIdx.x; v < n; v += blockDim.x)
+        current[v] = v == source ? 0u : 0xffffffffu;
+    __syncthreads();
+    for (unsigned round = 0; round < n; ++round) {
+        bool changed = false;
+        for (unsigned v = threadIdx.x; v < n; v += blockDim.x) {
+            unsigned best = relax_distance(rows, current, v, words, weighted != 0);
+            next[v] = best;
+            changed |= best != current[v];
+        }
+        int any = __syncthreads_or(changed);
+        unsigned* previous = current;
+        current = next;
+        next = previous;
+        if (!any) break;
+    }
+    for (unsigned v = threadIdx.x; v < n; v += blockDim.x)
+        output[blockIdx.x * n + v] = current[v];
+}
+
+// A finite distance needs a tight incoming edge unless it belongs to the
+// source. Every edge from a reachable vertex must satisfy the triangle bound.
+extern "C" __global__ void validate_distances(const unsigned long long* rows,
+                                             const unsigned* sources, unsigned n, unsigned words,
+                                             unsigned weighted, const unsigned* output,
+                                             unsigned* status) {
+    const unsigned inf = 0xffffffffu;
+    const unsigned source = sources[blockIdx.x];
+    const unsigned* distance = output + blockIdx.x * n;
+    bool failed = false;
+    for (unsigned v = threadIdx.x; v < n; v += blockDim.x) {
+        const unsigned d = distance[v];
+        failed |= (v == source && d != 0) || (v != source && d == 0);
+        bool justified = v == source || d == inf;
+        for (unsigned w = 0; w < words; ++w) {
+            unsigned long long neighbors = rows[v * words + w];
+            while (neighbors) {
+                unsigned u = w * 64 + __ffsll(neighbors) - 1;
+                neighbors &= neighbors - 1;
+                if (distance[u] == inf) continue;
+                unsigned weight = weighted ? (u + v) % 3 + 1 : 1;
+                unsigned long long candidate = (unsigned long long)distance[u] + weight;
+                failed |= d == inf || d > candidate;
+                justified |= d == candidate;
+            }
+        }
+        failed |= !justified;
+    }
+    int any = __syncthreads_or(failed);
+    if (threadIdx.x == 0) status[blockIdx.x] = any;
 }
 
 extern "C" __global__ void frontier_overlay(const unsigned long long* atlas,

@@ -1,4 +1,4 @@
-use super::native::with_gpu;
+use super::native::{Buffer, Kernel, Session, with_gpu};
 use std::ptr;
 use std::time::Instant;
 
@@ -18,6 +18,54 @@ pub struct Report {
     pub first_ms: f64,
 }
 
+// A heat pass owns two equal, disjoint FP32 allocations and the reduction
+// counter. The kernel signature and stream are fixed at construction.
+struct HeatPass<'s, 'ctx> {
+    gpu: &'s Session<'ctx>,
+    stencil: Kernel<'s>,
+    fields: [Buffer<'ctx, f32>; 2],
+    counter: Buffer<'ctx, u32>,
+    width: usize,
+}
+
+impl<'s, 'ctx: 's> HeatPass<'s, 'ctx> {
+    fn new(gpu: &'s Session<'ctx>, width: usize, tiled: bool) -> Result<Self, String> {
+        Ok(Self {
+            gpu,
+            stencil: gpu.kernel(if tiled { c"heat_tiled" } else { c"heat_linear" })?,
+            fields: [gpu.allocate(width * width)?, gpu.allocate(width * width)?],
+            counter: gpu.allocate(1)?,
+            width,
+        })
+    }
+
+    fn step(&self, odd: bool, count_above: Option<f32>) -> Result<(), String> {
+        let i = usize::from(odd);
+        let mut src = self.fields[i].address();
+        let mut dst = self.fields[1 - i].address();
+        let mut shift = self.width.trailing_zeros();
+        let mut count = i32::from(count_above.is_some());
+        let mut threshold = count_above.unwrap_or(0.);
+        let mut counter = self.counter.address();
+        let grid = [(self.width * self.width).div_ceil(256) as u32, 1, 1];
+        unsafe {
+            self.gpu.launch(
+                &self.stencil,
+                grid,
+                [256, 1, 1],
+                &mut [
+                    ptr::from_mut(&mut src).cast(),
+                    ptr::from_mut(&mut dst).cast(),
+                    ptr::from_mut(&mut shift).cast(),
+                    ptr::from_mut(&mut count).cast(),
+                    ptr::from_mut(&mut threshold).cast(),
+                    ptr::from_mut(&mut counter).cast(),
+                ],
+            )
+        }
+    }
+}
+
 pub fn run(initial: &[f32], n: usize, steps: usize, options: Options) -> Result<Report, String> {
     if !(32..=8192).contains(&n)
         || !n.is_power_of_two()
@@ -32,15 +80,9 @@ pub fn run(initial: &[f32], n: usize, steps: usize, options: Options) -> Result<
     }
     let first_start = Instant::now();
     with_gpu(include_str!("../../heat2d.cu"), |gpu| {
-        let stencil = gpu.kernel(if options.tiled {
-            c"heat_tiled"
-        } else {
-            c"heat_linear"
-        })?;
+        let pass = HeatPass::new(gpu, n, options.tiled)?;
         let reduce = gpu.kernel(c"count_above")?;
-        let a = gpu.allocate::<f32>(initial.len())?;
-        let b = gpu.allocate::<f32>(initial.len())?;
-        let counter = gpu.allocate::<u32>(1)?;
+        let counter = &pass.counter;
         let mut packed = if options.tiled {
             vec![0.; initial.len()]
         } else {
@@ -48,7 +90,6 @@ pub fn run(initial: &[f32], n: usize, steps: usize, options: Options) -> Result<
         };
         let mut field = vec![0.; initial.len()];
         let mut above = None;
-        let mut shift = n.trailing_zeros();
         let mut cells = initial.len() as u32;
         let grid = [cells.div_ceil(256), 1, 1];
         let mut threshold = options.threshold.unwrap_or(0.);
@@ -69,32 +110,20 @@ pub fn run(initial: &[f32], n: usize, steps: usize, options: Options) -> Result<
             } else {
                 initial
             };
-            gpu.write(&a, upload)?;
+            gpu.write(&pass.fields[0], upload)?;
             if options.threshold.is_some() {
-                gpu.write(&counter, &[0])?;
+                gpu.write(counter, &[0])?;
             }
             let mut counter_ptr = counter.address();
             let fused = options.fuse && options.threshold.is_some() && steps != 0;
             let (last, gpu_ms, resident) = gpu.timed(|| {
-                let (mut src, mut dst) = (&a, &b);
                 for step in 0..steps {
-                    let mut src_ptr = src.address();
-                    let mut dst_ptr = dst.address();
-                    let mut count = i32::from(fused && step + 1 == steps);
-                    let mut args = [
-                        ptr::from_mut(&mut src_ptr).cast(),
-                        ptr::from_mut(&mut dst_ptr).cast(),
-                        ptr::from_mut(&mut shift).cast(),
-                        ptr::from_mut(&mut count).cast(),
-                        ptr::from_mut(&mut threshold).cast(),
-                        ptr::from_mut(&mut counter_ptr).cast(),
-                    ];
-                    // The grid covers every cell. Input and output buffers are disjoint.
-                    unsafe {
-                        gpu.launch(&stencil, grid, [256, 1, 1], &mut args)?;
-                    }
-                    std::mem::swap(&mut src, &mut dst);
+                    pass.step(
+                        step % 2 == 1,
+                        (fused && step + 1 == steps).then_some(threshold),
+                    )?;
                 }
+                let src = &pass.fields[steps % 2];
                 if options.threshold.is_some() && !fused {
                     let mut src_ptr = src.address();
                     let mut args = [
@@ -124,7 +153,7 @@ pub fn run(initial: &[f32], n: usize, steps: usize, options: Options) -> Result<
                 gpu.download_into(last, &mut field)?;
             }
             if options.threshold.is_some() {
-                above = Some(gpu.download(&counter)?[0]);
+                above = Some(gpu.download(counter)?[0]);
             }
             if repeat == 0 {
                 first_ms = first_start.elapsed().as_secs_f64() * 1000.;

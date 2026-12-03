@@ -2,6 +2,16 @@ use super::*;
 
 const SAMPLES: usize = 21;
 
+pub(crate) fn brightness_input(width: u32, transpose: bool) -> Vec<u8> {
+    (0..width * width)
+        .map(|index| {
+            let (x, y) = (index % width, index / width);
+            let (x, y) = if transpose { (y, x) } else { (x, y) };
+            ((x * 3 + y / 3) & 255) as u8
+        })
+        .collect()
+}
+
 pub fn benchmark() -> Result<(), String> {
     let ptx = compile_source(include_bytes!("../../matrix.cu"), false)?;
     with_device_context(|cuda| measure(cuda, &ptx))
@@ -87,16 +97,10 @@ fn measure(cuda: &Library, ptx: &[u8]) -> Result<(), String> {
         for width in [1024u32, 4096, 8192] {
             let mut count = width * width;
             let size = count as usize;
-            let layer = |transpose: bool| -> Vec<u8> {
-                (0..count)
-                    .map(|index| {
-                        let (x, y) = (index % width, index / width);
-                        let (x, y) = if transpose { (y, x) } else { (x, y) };
-                        ((x * 3 + y / 3) & 255) as u8
-                    })
-                    .collect()
-            };
-            let (a, b) = (layer(false), layer(true));
+            let (a, b) = (
+                brightness_input(width, false),
+                brightness_input(width, true),
+            );
             let (mut a_gpu, mut b_gpu, mut sum_gpu, mut image_gpu) = (0, 0, 0, 0);
             for (buffer, bytes) in [
                 (&mut a_gpu, size),

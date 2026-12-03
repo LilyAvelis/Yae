@@ -58,3 +58,30 @@ extern "C" __global__ void finish_add(const unsigned long long* a,const unsigned
     if(i<n)out[i]=sum+(before&1u);
     if(i==n-1)out[n]=combine(prior_tile,inclusive)&1u;
 }
+// Alternative: materialize raw limb sums and one generate-carry bit per limb.
+// This trades an additional large write for avoiding the second read of both inputs.
+extern "C" __global__ void reduce_tiles_saved(const unsigned long long* a,const unsigned long long* b,
+        unsigned long long* sums,unsigned* generate,unsigned* blocks,unsigned n) {
+    __shared__ unsigned totals[8];
+    unsigned i=blockIdx.x*256u+threadIdx.x, lane=threadIdx.x&31u;
+    unsigned long long sum=0; unsigned g=0, state=2u;
+    if(i<n){sum=a[i]+b[i];g=sum<a[i];sums[i]=sum;state=g|((sum==~0ULL)<<1);}
+    unsigned bits=__ballot_sync(0xffffffffu,g!=0);
+    if(lane==0 && i<n)generate[i/32u]=bits;
+    unsigned prefix=tile_scan(state,totals);
+    if(threadIdx.x==255)blocks[blockIdx.x]=prefix;
+}
+extern "C" __global__ void finish_add_saved(const unsigned long long* sums,const unsigned* generate,
+        const unsigned* tile_prefix,unsigned long long* out,unsigned n) {
+    __shared__ unsigned totals[8];
+    unsigned i=blockIdx.x*256u+threadIdx.x,lane=threadIdx.x&31u;
+    unsigned long long sum=0;unsigned state=2u;
+    if(i<n){sum=sums[i];unsigned g=(generate[i/32u]>>lane)&1u;state=g|((sum==~0ULL)<<1);}
+    unsigned inclusive=tile_scan(state,totals);
+    unsigned previous=__shfl_up_sync(0xffffffffu,inclusive,1);
+    unsigned prior_tile=blockIdx.x?tile_prefix[blockIdx.x-1]:2u;
+    unsigned before=threadIdx.x==0?prior_tile:combine(prior_tile,previous);
+    if(lane==0 && threadIdx.x!=0)before=combine(prior_tile,totals[(threadIdx.x>>5)-1]);
+    if(i<n)out[i]=sum+(before&1u);
+    if(i==n-1)out[n]=combine(prior_tile,inclusive)&1u;
+}

@@ -66,10 +66,32 @@ def compile_kernel():
             api(rtc, "nvrtcDestroyProgram", handle_pointer)(c.byref(program))
 
 
+def atlas_cells(header):
+    if len(header) < 12:
+        raise ValueError("Incomplete YAE1 header")
+    magic, width, height = struct.unpack_from("<4sII", header)
+    cells = width * height
+    if magic != b"YAE1" or not 1 <= cells <= 1_048_576:
+        raise ValueError("Invalid YAE1 magic or dimensions")
+    return cells
+
+
+def read_atlas(path):
+    with path.open("rb") as file:
+        header = file.read(12)
+        length = 8 * atlas_cells(header)
+        if os.fstat(file.fileno()).st_size != length + 12:
+            raise ValueError("YAE1 dimensions do not match file length")
+        payload = file.read(length + 1)
+        if len(payload) != length:
+            raise ValueError("YAE1 file length changed during read")
+        return header + payload
+
+
 def execute(file_bytes, values):
-    if len(file_bytes) < 20 or (len(file_bytes) - 12) % 8:
-        raise ValueError("Expected a 12-byte header and one or more 8-byte cells")
-    cell_count = (len(file_bytes) - 12) // 8
+    cell_count = atlas_cells(file_bytes)
+    if len(file_bytes) != 12 + cell_count * 8:
+        raise ValueError("YAE1 dimensions do not match file length")
     if cell_count > 1_048_576 or not 1 <= len(values) <= 65_536:
         raise ValueError("Prototype limit is 1,048,576 cells and 65,536 inputs")
     if any(not 0 <= value < 2**32 for value in values):
@@ -128,7 +150,7 @@ def main():
             with args.file.open("xb") as target:
                 target.write(struct.pack("<4s10I", b"YAE1", 2, 2, 1, 1, 3, 0, 2, 2, 0, 0))
             return 0
-        results = execute(args.file.read_bytes(), args.inputs)
+        results = execute(read_atlas(args.file), args.inputs)
     except (OSError, RuntimeError, ValueError) as error:
         parser.exit(1, f"{error}\n")
     messages = {0: "ok", 1: "step limit", 2: "bad header", 3: "invalid cell address",

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Обновление раскладки</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #eff0e7; color: #2b3c2c; font-family: system-ui; }
+  main { padding: 48px; }
+  h1 { margin: 0; font-size: 32px; line-height: 48px; }
+  button { display: block; width: 304px; margin: 14px 0; padding: 9px 16px; border-radius: 8px; border: 1px solid #acbaa4; background: #f9fbf4; color: #283e2e; text-align: center; }
+  .details { width: 304px; min-height: 45px; padding: 12px; background: #dce5d2; border-radius: 9px; }
+  .details.expanded { min-height: 104px; background: #d0e0be; }
+  .details p { margin: 0; font-size: 16px; line-height: 22px; }
+  .reference { display: block; height: 28px; width: 128px; margin-top: 12px; background: #983d4d; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Обновление раскладки</h1>
+  <button id="expand" type="button">Развернуть запись</button>
+  <article id="details" class="details"><p id="details-text">Сводка с пирса.</p></article>
+  <div id="next-block" class="reference"></div>
+</main>
+<script>
+  const details = document.getElementById("details");
+  const text = document.querySelector("#details-text");
+  document.getElementById("expand").addEventListener("click", () => {
+    requestAnimationFrame(() => {
+      details.classList.add("expanded");
+      details.style.width = "190px";
+      text.textContent = "После вечернего обхода ветер стих. Запись перенесена в журнал наблюдений.";
+    });
+  });
+</script>
+</body>
+</html>

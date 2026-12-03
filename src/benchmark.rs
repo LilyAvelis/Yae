@@ -1,21 +1,24 @@
+#[path = "../galagern/yae1.rs"]
+mod yae1;
+
 use crate::cuda::{self, GpuSample};
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-const COUNTS: [usize; 4] = [1, 128, 4096, 65_536];
+pub(crate) const COUNTS: [usize; 4] = [1, 128, 4096, 65_536];
 const SAMPLES: usize = 21;
 const FULL_RUNS: usize = 3;
 
-struct Case {
-    name: &'static str,
-    atlas: &'static [u8],
-    one: u32,
-    period: u32,
-    start: u32,
-    native: fn(u32) -> u32,
+pub(crate) struct Case {
+    pub name: &'static str,
+    pub atlas: &'static [u8],
+    pub one: u32,
+    pub period: u32,
+    pub start: u32,
+    pub native: fn(u32) -> u32,
 }
 
-const CASES: [Case; 4] = [
+pub(crate) const CASES: [Case; 4] = [
     Case {
         name: "first",
         atlas: include_bytes!("../first.yae"),
@@ -207,7 +210,7 @@ pub fn swarm(count: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn small_divisors(input: u32) -> [u32; 3] {
+pub(crate) fn small_divisors(input: u32) -> [u32; 3] {
     let mut count = 0;
     for divisor in 2..=257 {
         count += u32::from(input.is_multiple_of(divisor));
@@ -216,7 +219,7 @@ fn small_divisors(input: u32) -> [u32; 3] {
     [0, count, 2564 + 2 * count]
 }
 
-fn cpu_batch<T: Copy + Default, const N: usize>(
+pub(crate) fn cpu_batch<T: Copy + Default, const N: usize>(
     inputs: &[u32],
     evaluate: impl Fn(u32) -> T,
 ) -> Duration {
@@ -245,49 +248,6 @@ fn median<const N: usize>(mut samples: [Duration; N]) -> Duration {
     samples[N / 2]
 }
 
-fn interpret(cells: &[[u32; 2]], mut value: u32) -> [u32; 3] {
-    let mut registers = [0u32; 4];
-    let mut pc = 0;
-    for steps in 0..4096 {
-        let Some(&[opcode, operand]) = cells.get(pc) else {
-            return [3, value, steps];
-        };
-        pc += 1;
-        match opcode {
-            0 => return [0, value, steps + 1],
-            1 => value = value.wrapping_add(operand),
-            2 => value = value.wrapping_mul(operand),
-            3 => {
-                if value < 10 {
-                    pc = operand as usize;
-                }
-            }
-            4 => value = operand,
-            5 => {
-                if value == 0 {
-                    pc = operand as usize;
-                }
-            }
-            6 => pc = operand as usize,
-            7 => value = value.wrapping_sub(operand),
-            8 => value &= operand,
-            9 if operand == 0 => return [6, value, steps + 1],
-            9 => value /= operand,
-            10..=13 => {
-                let Some(register) = registers.get_mut(operand as usize) else {
-                    return [5, value, steps + 1];
-                };
-                match opcode {
-                    10 => value = *register,
-                    11 => *register = value,
-                    12 => value = value.wrapping_add(*register),
-                    13 if *register == 0 => return [6, value, steps + 1],
-                    13 => value %= *register,
-                    _ => unreachable!(),
-                }
-            }
-            _ => return [4, value, steps + 1],
-        }
-    }
-    [1, value, 4096]
+pub(crate) fn interpret(cells: &[[u32; 2]], value: u32) -> [u32; 3] {
+    yae1::evaluate(value, |pc| cells.get(pc).copied())
 }

@@ -22,6 +22,10 @@ macro_rules! launch {
     }};
 }
 
+#[path = "prime_chain/compressed.rs"]
+mod compressed;
+pub(super) use compressed::run as compressed_experiment;
+
 struct Chain {
     catalog: Vec<u32>,
     ops: Vec<u32>,

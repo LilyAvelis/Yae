@@ -575,6 +575,380 @@ fn triangles(
     Ok(())
 }
 
+/// A short end-to-end COUNT experiment; masks are built only for words that
+/// appear in the requested phrases, not for the entire vocabulary.
+pub(super) fn query_diversity() -> Result<(), String> {
+    use std::collections::HashMap;
+    const DOC: usize = 257;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(16)
+        .build()
+        .map_err(|e| e.to_string())?;
+    println!(
+        "Phrase COUNT: token IDs, document length 257; unique share means distinct token IDs / positions. 12 queries (lengths 3..8), includes word and document boundaries. Indexed rows only for queried words. Median 3 after warmup; CPU raw, CPU indexed and GPU return same counts; GPU event and return use resident masks, index build/upload shown separately."
+    );
+    with_gpu(include_str!("../../mask-index.cu"), |g| {
+        let main = g.kernel(c"phrase_diverse_count")?;
+        let finish = g.kernel(c"finish_counts")?;
+        for n in [16_387usize, 65_539] {
+            for percentage in [1usize, 25, 100] {
+                let distinct = (n * percentage / 100).max(1);
+                let tokens: Vec<u32> = (0..n).map(|i| (i % distinct) as u32).collect();
+                let mut phrases = Vec::new();
+                for len in 3..=8 {
+                    for pos in [64usize - len / 2, DOC - len + 1] {
+                        phrases.push(tokens[pos..pos + len].to_vec());
+                    }
+                }
+                let crossing = &phrases[1];
+                if tokens[DOC - crossing.len() + 1..DOC + 1] != crossing[..] {
+                    return Err("document boundary fixture missing".into());
+                }
+                let expected: Vec<u64> = phrases
+                    .iter()
+                    .map(|phrase| {
+                        tokens
+                            .windows(phrase.len())
+                            .enumerate()
+                            .filter(|(i, part)| {
+                                i / DOC == (i + phrase.len() - 1) / DOC
+                                    && *part == phrase.as_slice()
+                            })
+                            .count() as u64
+                    })
+                    .collect();
+                if expected[0] == 0 {
+                    return Err("word boundary valid fixture missing".into());
+                }
+                let build_start = Instant::now();
+                let words = n.div_ceil(64);
+                let mut rows = HashMap::new();
+                let mut queries = vec![0u32; phrases.len() * 9];
+                for (i, phrase) in phrases.iter().enumerate() {
+                    queries[i * 9] = phrase.len() as u32;
+                    for (j, &token) in phrase.iter().enumerate() {
+                        let next = rows.len();
+                        let id = *rows.entry(token).or_insert(next);
+                        queries[i * 9 + j + 1] = id as u32;
+                    }
+                }
+                let mut masks = vec![0u64; rows.len() * words];
+                for (i, &token) in tokens.iter().enumerate() {
+                    if let Some(&row) = rows.get(&token) {
+                        set(&mut masks[row * words..(row + 1) * words], i);
+                    }
+                }
+                let mut valid = vec![0u64; 8 * words];
+                for len in 3..=8 {
+                    for i in 0..=n - len {
+                        if i / DOC == (i + len - 1) / DOC {
+                            set(&mut valid[(len - 1) * words..len * words], i);
+                        }
+                    }
+                }
+                let build = ms(build_start);
+                let raw = || {
+                    phrases
+                        .iter()
+                        .map(|phrase| {
+                            tokens
+                                .windows(phrase.len())
+                                .enumerate()
+                                .filter(|(i, part)| {
+                                    i / DOC == (i + phrase.len() - 1) / DOC
+                                        && *part == phrase.as_slice()
+                                })
+                                .count() as u64
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let index = || {
+                    (0..phrases.len())
+                        .map(|q| {
+                            let len = queries[q * 9] as usize;
+                            (0..words)
+                                .map(|w| {
+                                    let mut hits = valid[(len - 1) * words + w];
+                                    for j in 0..len {
+                                        let row = queries[q * 9 + j + 1] as usize;
+                                        let mut bits = masks[row * words + w];
+                                        if j > 0 {
+                                            bits >>= j;
+                                            if w + 1 < words {
+                                                bits |= masks[row * words + w + 1] << (64 - j);
+                                            }
+                                        }
+                                        hits &= bits;
+                                    }
+                                    u64::from(hits.count_ones())
+                                })
+                                .sum()
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let raw_ms = cpu_time(&expected, raw)?;
+                let index_ms = cpu_time(&expected, index)?;
+                let raw_parallel = cpu_time(&expected, || {
+                    pool.install(|| {
+                        phrases
+                            .par_iter()
+                            .map(|phrase| {
+                                tokens
+                                    .windows(phrase.len())
+                                    .enumerate()
+                                    .filter(|(i, part)| {
+                                        i / DOC == (i + phrase.len() - 1) / DOC
+                                            && *part == phrase.as_slice()
+                                    })
+                                    .count() as u64
+                            })
+                            .collect()
+                    })
+                })?;
+                let upload_start = Instant::now();
+                let d_masks = g.upload(&masks)?;
+                let d_valid = g.upload(&valid)?;
+                let d_queries = g.upload(&queries)?;
+                let upload = ms(upload_start);
+                let groups = GROUPS.min((words as u32).div_ceil(BLOCK).max(1) * 8);
+                let partial = g.allocate::<u64>(groups as usize * phrases.len())?;
+                let output = g.allocate::<u64>(phrases.len())?;
+                let launch = || {
+                    let (mut a, mut b, mut q, mut w, mut cells, mut tmp, mut gr, mut out) = (
+                        d_masks.address(),
+                        d_valid.address(),
+                        d_queries.address(),
+                        words as u32,
+                        n as u32,
+                        partial.address(),
+                        groups,
+                        output.address(),
+                    );
+                    unsafe {
+                        g.launch(
+                            &main,
+                            [groups, phrases.len() as u32, 1],
+                            [BLOCK, 1, 1],
+                            &mut [
+                                ptr(&mut a),
+                                ptr(&mut b),
+                                ptr(&mut q),
+                                ptr(&mut w),
+                                ptr(&mut cells),
+                                ptr(&mut tmp),
+                            ],
+                        )?;
+                        g.launch(
+                            &finish,
+                            [phrases.len() as u32, 1, 1],
+                            [BLOCK, 1, 1],
+                            &mut [ptr(&mut tmp), ptr(&mut gr), ptr(&mut out)],
+                        )
+                    }
+                };
+                launch()?;
+                same("phrase diversity warmup", &expected, g.download(&output)?)?;
+                let (mut device, mut returning) = ([0f64; 3], [0f64; 3]);
+                for k in 0..3 {
+                    device[k] = g.timed(launch)?.1;
+                    same("phrase diversity device", &expected, g.download(&output)?)?;
+                    let start = Instant::now();
+                    launch()?;
+                    let got = g.download(&output)?;
+                    returning[k] = ms(start);
+                    same("phrase diversity return", &expected, got)?;
+                }
+                println!(
+                    "phrase-diversity n={n} unique={distinct}/{n} requested={percentage}% rows={} jobs={} len=3..8 raw1={raw_ms:.4}ms raw16={raw_parallel:.4}ms bit1={index_ms:.4}ms build={build:.4}ms upload={upload:.4}ms gpu={:.4}ms return={:.4}ms parity=OK",
+                    rows.len(),
+                    phrases.len(),
+                    median(device),
+                    median(returning)
+                );
+            }
+        }
+        query_reuse(g)?;
+        Ok(())
+    })
+}
+
+fn query_reuse(g: &Session<'_>) -> Result<(), String> {
+    use std::collections::HashMap;
+    const N: usize = 65_539;
+    const VOCAB: usize = 512;
+    const DOC: usize = 257;
+    let words = N.div_ceil(64);
+    let tokens: Vec<u32> = (0..N).map(|i| (i % VOCAB) as u32).collect();
+    let start = Instant::now();
+    let mut masks = vec![0u64; VOCAB * words];
+    let mut valid = vec![0u64; 8 * words];
+    for (i, &id) in tokens.iter().enumerate() {
+        set(
+            &mut masks[id as usize * words..(id as usize + 1) * words],
+            i,
+        );
+    }
+    for len in 3..=8 {
+        for i in 0..=N - len {
+            if i / DOC == (i + len - 1) / DOC {
+                set(&mut valid[(len - 1) * words..len * words], i);
+            }
+        }
+    }
+    let build = ms(start);
+    let start = Instant::now();
+    let dm = g.upload(&masks)?;
+    let dv = g.upload(&valid)?;
+    let upload = ms(start);
+    let kernel = g.kernel(c"phrase_diverse_count")?;
+    let finish = g.kernel(c"finish_counts")?;
+    let index = |query: &[u32; 9]| -> u64 {
+        let len = query[0] as usize;
+        (0..words)
+            .map(|w| {
+                let mut hits = valid[(len - 1) * words + w];
+                for j in 0..len {
+                    let row = query[j + 1] as usize;
+                    let mut bits = masks[row * words + w];
+                    if j > 0 {
+                        bits >>= j;
+                        if w + 1 < words {
+                            bits |= masks[row * words + w + 1] << (64 - j);
+                        }
+                    }
+                    hits &= bits;
+                }
+                u64::from(hits.count_ones())
+            })
+            .sum()
+    };
+    let dedup = |queries: &[[u32; 9]]| {
+        let mut map = HashMap::new();
+        let mut unique = Vec::new();
+        let mut order = Vec::with_capacity(queries.len());
+        for &q in queries {
+            let id = *map.entry(q).or_insert_with(|| {
+                let id = unique.len();
+                unique.push(q);
+                id
+            });
+            order.push(id);
+        }
+        (unique, order)
+    };
+    let cpu_dedup = |queries: &[[u32; 9]]| {
+        let (unique, order) = dedup(queries);
+        let result: Vec<_> = unique.iter().map(&index).collect();
+        order.into_iter().map(|i| result[i]).collect::<Vec<_>>()
+    };
+    let gpu_exec = |queries: &[[u32; 9]]| -> Result<Vec<u64>, String> {
+        let q = g.upload(queries.as_flattened())?;
+        let groups = GROUPS.min((words as u32).div_ceil(BLOCK).max(1) * 8);
+        let partial = g.allocate::<u64>(groups as usize * queries.len())?;
+        let out = g.allocate::<u64>(queries.len())?;
+        let (mut a, mut b, mut query, mut w, mut cells, mut tmp, mut group, mut result) = (
+            dm.address(),
+            dv.address(),
+            q.address(),
+            words as u32,
+            N as u32,
+            partial.address(),
+            groups,
+            out.address(),
+        );
+        unsafe {
+            g.launch(
+                &kernel,
+                [groups, queries.len() as u32, 1],
+                [BLOCK, 1, 1],
+                &mut [
+                    ptr(&mut a),
+                    ptr(&mut b),
+                    ptr(&mut query),
+                    ptr(&mut w),
+                    ptr(&mut cells),
+                    ptr(&mut tmp),
+                ],
+            )?;
+            g.launch(
+                &finish,
+                [queries.len() as u32, 1, 1],
+                [BLOCK, 1, 1],
+                &mut [ptr(&mut tmp), ptr(&mut group), ptr(&mut result)],
+            )?;
+        }
+        g.sync()?;
+        g.download(&out)
+    };
+    println!(
+        "Query reuse: fixed corpus n={N} vocab={VOCAB} doc={DOC}; 100/400 phrase queries, exact distinct fraction. CPU ready index query time includes result allocation; GPU wall includes query upload, scratch allocation, execution and count readback. Dedup timings additionally include host hash mapping and expansion; index build={build:.4}ms upload={upload:.4}ms excluded from query times. Median 3 after warmup."
+    );
+    for jobs in [100usize, 400] {
+        for percentage in [1usize, 25, 100] {
+            let unique_count = jobs * percentage / 100;
+            let source: Vec<[u32; 9]> = (0..unique_count)
+                .map(|k| {
+                    let len = 3 + k % 6;
+                    let mut q = [0u32; 9];
+                    q[0] = len as u32;
+                    for j in 0..len {
+                        q[j + 1] = ((k + j) % VOCAB) as u32;
+                    }
+                    q
+                })
+                .collect();
+            let queries: Vec<_> = (0..jobs)
+                .map(|i| source[((i * 73) % jobs) % unique_count])
+                .collect();
+            let (check_unique, _) = dedup(&queries);
+            if check_unique.len() != unique_count {
+                return Err("query diversity fixture count mismatch".into());
+            }
+            let expected: Vec<u64> = queries
+                .iter()
+                .map(|q| {
+                    let len = q[0] as usize;
+                    tokens
+                        .windows(len)
+                        .enumerate()
+                        .filter(|(i, part)| {
+                            i / DOC == (i + len - 1) / DOC && *part == &q[1..1 + len]
+                        })
+                        .count() as u64
+                })
+                .collect();
+            let cpu_plain = cpu_time(&expected, || queries.iter().map(&index).collect())?;
+            let cpu_reuse = cpu_time(&expected, || cpu_dedup(&queries))?;
+            let measure = |reuse: bool| -> Result<f64, String> {
+                let run = || -> Result<Vec<u64>, String> {
+                    if reuse {
+                        let (unique, order) = dedup(&queries);
+                        let result = gpu_exec(&unique)?;
+                        Ok(order.into_iter().map(|i| result[i]).collect())
+                    } else {
+                        gpu_exec(&queries)
+                    }
+                };
+                same("query reuse GPU warmup", &expected, run()?)?;
+                let mut times = [0f64; 3];
+                for t in &mut times {
+                    let start = Instant::now();
+                    let got = run()?;
+                    *t = ms(start);
+                    same("query reuse GPU", &expected, got)?;
+                }
+                Ok(median(times))
+            };
+            let plain = measure(false)?;
+            let reused = measure(true)?;
+            println!(
+                "query-reuse jobs={jobs} distinct={unique_count}/{jobs} unique_pct={percentage} cpu_no_dedup={cpu_plain:.4}ms cpu_dedup={cpu_reuse:.4}ms gpu_no_dedup={plain:.4}ms gpu_dedup={reused:.4}ms parity=OK"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::mask_cpu;

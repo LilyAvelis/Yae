@@ -965,3 +965,7 @@ mod scaling;
 pub fn scale() -> Result<(), String> {
     with_gpu(SOURCE, scaling::run)
 }
+
+pub fn poisson_experiment() -> Result<(), String> {
+    with_gpu(SOURCE, scaling::poisson)
+}

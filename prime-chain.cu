@@ -84,3 +84,35 @@ extern "C" __global__ void chain_word_finish(
     }
     if (threadIdx.x == 0) *result = products[0] * catalog[operations[4 * groups]];
 }
+// Signed occurrence histogram of catalog IDs. A division decreases the count;
+// no divisibility-at-each-step assumption is made, so rationals remain exact
+// as signed exponent vectors. Each operation references an existing catalog ID.
+extern "C" __global__ void chain_hist_clear(int* histogram, Word entries) {
+    Word i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<entries)histogram[i]=0;
+}
+extern "C" __global__ void chain_hist_u32(const Word* operations, Word count, int* histogram) {
+    Word i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<count) { Word op=operations[i]; atomicAdd(histogram+(op&0x7fffffffu),(op&0x80000000u)?-1:1); }
+}
+// Two little-endian bytes per operation: 15-bit catalog index + division bit.
+extern "C" __global__ void chain_hist_u16(const unsigned char* operations, Word count, int* histogram) {
+    Word i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<count) {
+        Word op=Word(operations[2ull*i])|(Word(operations[2ull*i+1])<<8);
+        atomicAdd(histogram+(op&0x7fffu),(op&0x8000u)?-1:1);
+    }
+}
+extern "C" __global__ void chain_hist_reduce(const int* histogram,const unsigned char* factors,
+                                               Word entries,long long* output) {
+    Word p=blockIdx.x*blockDim.x+threadIdx.x;
+    if(p>=64)return;
+    long long total=0;
+    for(Word i=0;i<entries;++i)total+=(long long)histogram[i]*factors[(unsigned long long)i*64+p];
+    output[p]=total;
+}
+// 7-bit catalog index + high division bit, one byte per operation.
+extern "C" __global__ void chain_hist_u8(const unsigned char* operations, Word count, int* histogram) {
+    Word i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<count) { Word op=operations[i]; atomicAdd(histogram+(op&0x7fu),(op&0x80u)?-1:1); }
+}
