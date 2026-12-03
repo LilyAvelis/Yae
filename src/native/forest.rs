@@ -1,11 +1,18 @@
 use super::{forest_cpu, number_atlas::Gmp};
 use crate::cuda::native::{Buffer, Kernel, Session, with_gpu};
-use rayon::prelude::*;
+mod fixture;
+mod timing;
+use fixture::{Fixture, fixture};
 use std::time::Instant;
+use timing::{cpu_time, gpu_time, median, verify};
 
 #[path = "forest_ntt.rs"]
 mod forest_ntt;
+#[path = "forest_species.rs"]
+mod forest_species;
+pub(super) use forest_factorial_cache::run as factorial_cache_experiment;
 use forest_ntt::{Level, NttPlan};
+pub(super) use forest_species::run as species_experiment;
 
 const ROOT: u32 = u32::MAX;
 const BLOCK: u32 = 256;
@@ -23,7 +30,7 @@ const SOURCE: &str = concat!(
     "\n",
     include_str!("../../forest-ordinary.cu"),
     "\n",
-    include_str!("../../number-mul.cu"),
+    include_str!("../../ntt-common.cuh"),
     "\n",
     include_str!("../../forest-ntt.cu"),
     "\n",
@@ -50,8 +57,10 @@ impl Assembly<'_, '_> {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Leaves {
     Prime(u64),
+    OddPrime(u64),
     Ordinary(u64),
 }
 
@@ -64,109 +73,15 @@ macro_rules! launch {
     }};
 }
 
-struct Fixture {
-    profile: &'static str,
-    size: usize,
-    batch: usize,
-    parents: Vec<u32>,
-}
-
-fn fixture(profile: &'static str, size: usize, batch: usize) -> Fixture {
-    let mut parents = Vec::with_capacity(size * batch);
-    for row in 0..batch {
-        let shape = match profile {
-            "mixed" => ["balanced", "forest", "star", "random"][row % 4],
-            other => other,
-        };
-        let mut children = vec![Vec::new(); size];
-        let mut roots = vec![0];
-        let mut state = 0x6a09e667f3bcc909u64.wrapping_add(row as u64);
-        for child in 1..size {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            let parent = match shape {
-                "path" => child - 1,
-                "star" => 0,
-                "balanced" => (child - 1) / 2,
-                "forest" if state.is_multiple_of(13) => {
-                    roots.push(child);
-                    continue;
-                }
-                _ => (state as usize) % child,
-            };
-            children[parent].push(child);
-        }
-        let first = parents.len();
-        let mut visit: Vec<_> = roots.into_iter().rev().map(|node| (node, ROOT)).collect();
-        while let Some((node, parent)) = visit.pop() {
-            let index = (parents.len() - first) as u32;
-            parents.push(parent);
-            visit.extend(children[node].iter().rev().map(|&child| (child, index)));
-        }
-    }
-    Fixture {
-        profile,
-        size,
-        batch,
-        parents,
-    }
-}
-
-impl Fixture {
-    fn map<T: Send>(
-        &self,
-        parallel: bool,
-        compute: impl Fn(&[u32], bool) -> Result<T, String> + Sync,
-    ) -> Result<Vec<T>, String> {
-        if parallel && self.batch > 1 {
-            self.parents
-                .par_chunks_exact(self.size)
-                .map(|row| compute(row, false))
-                .collect()
-        } else {
-            self.parents
-                .chunks_exact(self.size)
-                .map(|row| compute(row, parallel))
-                .collect()
-        }
-    }
-}
-
-fn median(mut samples: [f64; REPEATS]) -> f64 {
-    samples.sort_unstable_by(f64::total_cmp);
-    samples[REPEATS / 2]
-}
-
-fn verify<T: PartialEq>(actual: &T, expected: &T, label: &str) -> Result<(), String> {
-    if actual == expected {
-        Ok(())
-    } else {
-        Err(format!("Forest parity failed in {label}"))
-    }
-}
-
-fn cpu_time<T: PartialEq>(
-    label: &str,
-    expected: &T,
-    compute: impl Fn() -> Result<T, String>,
-) -> Result<f64, String> {
-    verify(&compute()?, expected, label)?;
-    let mut samples = [0.; REPEATS];
-    for time in &mut samples {
-        let now = Instant::now();
-        let result = compute()?;
-        *time = now.elapsed().as_secs_f64() * 1000.;
-        verify(&result, expected, label)?;
-    }
-    Ok(median(samples))
-}
+#[path = "forest_factorial_cache.rs"]
+mod forest_factorial_cache;
 
 struct Kernels<'a> {
     hook_tiles: Kernel<'a>,
     hook_top: Kernel<'a>,
     hooks: Kernel<'a>,
     exponent_init: Kernel<'a>,
+    exponent_seed: Kernel<'a>,
     exponent_subtract: Kernel<'a>,
     binary: Kernel<'a>,
     reconstruct: Kernel<'a>,
@@ -175,6 +90,7 @@ struct Kernels<'a> {
     product_carry: Kernel<'a>,
     parallel_carry: Kernel<'a>,
     product_output: Kernel<'a>,
+    product_output_shifted: Kernel<'a>,
     hist_clear: Kernel<'a>,
     hist_count: Kernel<'a>,
     plain_leaves: Kernel<'a>,
@@ -183,8 +99,10 @@ struct Kernels<'a> {
     count_ntt_pairs: Kernel<'a>,
     leaf_clear: Kernel<'a>,
     leaf_count: Kernel<'a>,
+    leaf_count_odd: Kernel<'a>,
     leaf_offsets: Kernel<'a>,
     leaf_emit: Kernel<'a>,
+    leaf_emit_odd: Kernel<'a>,
 }
 
 impl<'a> Kernels<'a> {
@@ -194,6 +112,7 @@ impl<'a> Kernels<'a> {
             hook_top: gpu.kernel(c"forest_build_top")?,
             hooks: gpu.kernel(c"forest_hooks")?,
             exponent_init: gpu.kernel(c"forest_exponents_init")?,
+            exponent_seed: gpu.kernel(c"forest_exponents_seed")?,
             exponent_subtract: gpu.kernel(c"forest_exponents_subtract")?,
             binary: gpu.kernel(c"forest_binary")?,
             reconstruct: gpu.kernel(c"forest_from_exponents")?,
@@ -202,6 +121,7 @@ impl<'a> Kernels<'a> {
             product_carry: gpu.kernel(c"forest_product_carry")?,
             parallel_carry: gpu.kernel(c"forest_ntt_carry_cta")?,
             product_output: gpu.kernel(c"forest_product_output")?,
+            product_output_shifted: gpu.kernel(c"forest_product_output_shifted")?,
             hist_clear: gpu.kernel(c"forest_hist_clear")?,
             hist_count: gpu.kernel(c"forest_hist_count")?,
             plain_leaves: gpu.kernel(c"forest_plain_leaves")?,
@@ -210,8 +130,10 @@ impl<'a> Kernels<'a> {
             count_ntt_pairs: gpu.kernel(c"forest_count_ntt_pairs")?,
             leaf_clear: gpu.kernel(c"forest_leaf_clear")?,
             leaf_count: gpu.kernel(c"forest_leaf_count")?,
+            leaf_count_odd: gpu.kernel(c"forest_leaf_count_odd")?,
             leaf_offsets: gpu.kernel(c"forest_leaf_offsets")?,
             leaf_emit: gpu.kernel(c"forest_leaf_emit")?,
+            leaf_emit_odd: gpu.kernel(c"forest_leaf_emit_odd")?,
         })
     }
 }
@@ -325,15 +247,26 @@ impl<'a> GpuForest<'a> {
         kernels: &Kernels<'_>,
         spf: u64,
     ) -> Result<(), String> {
+        self.compute_exponents_with(gpu, kernels, spf, &kernels.exponent_init, spf)
+    }
+
+    fn compute_exponents_with(
+        &self,
+        gpu: &Session<'_>,
+        kernels: &Kernels<'_>,
+        spf: u64,
+        initialize: &Kernel<'_>,
+        source: u64,
+    ) -> Result<(), String> {
         let Self { size, batch, .. } = *self;
         let hooks = self.hooks.address();
         let exponents = self.exponents.address();
         launch!(
             gpu,
-            &kernels.exponent_init,
+            initialize,
             [(size + 1).div_ceil(BLOCK), batch, 1],
             BLOCK,
-            spf,
+            source,
             exponents,
             size
         )?;
@@ -383,10 +316,20 @@ impl<'a> GpuForest<'a> {
         leaves: Leaves,
         assembly: Assembly<'_, '_>,
     ) -> Result<(), String> {
+        let root = self.product_root(gpu, kernels, leaves, assembly)?;
+        self.write_product(gpu, kernels, leaves, root)
+    }
+
+    fn product_root(
+        &self,
+        gpu: &Session<'_>,
+        kernels: &Kernels<'_>,
+        leaves: Leaves,
+        assembly: Assembly<'_, '_>,
+    ) -> Result<[u64; 2], String> {
         let Self {
             size,
             batch,
-            capacity,
             leafcap,
             ..
         } = *self;
@@ -396,10 +339,14 @@ impl<'a> GpuForest<'a> {
         let mut next_values = self.leaf_values[1].address();
         let mut next_lengths = self.leaf_lengths[1].address();
         let coefficients = self.coefficients.address();
-        if let (Leaves::Prime(source), Some(scan), true) =
-            (&leaves, &self.leaf_scan, assembly.parallel())
+        if let (Leaves::Prime(source) | Leaves::OddPrime(source), Some(scan), true) =
+            (leaves, &self.leaf_scan, assembly.parallel())
         {
-            let source = *source;
+            let (count, emit) = if matches!(leaves, Leaves::OddPrime(_)) {
+                (&kernels.leaf_count_odd, &kernels.leaf_emit_odd)
+            } else {
+                (&kernels.leaf_count, &kernels.leaf_emit)
+            };
             let tiles = scan.tiles;
             let offsets = scan.offsets.address();
             let sums = scan.sums.address();
@@ -416,7 +363,7 @@ impl<'a> GpuForest<'a> {
             )?;
             launch!(
                 gpu,
-                &kernels.leaf_count,
+                count,
                 [tiles, batch, 1],
                 BLOCK,
                 source,
@@ -438,7 +385,7 @@ impl<'a> GpuForest<'a> {
             )?;
             launch!(
                 gpu,
-                &kernels.leaf_emit,
+                emit,
                 [tiles, batch, 1],
                 BLOCK,
                 source,
@@ -454,6 +401,7 @@ impl<'a> GpuForest<'a> {
             let (kernel, source) = match leaves {
                 Leaves::Prime(addr) => (&kernels.product_leaves, addr),
                 Leaves::Ordinary(addr) => (&kernels.plain_leaves, addr),
+                Leaves::OddPrime(_) => return Err("Odd product requires parallel leaves".into()),
             };
             launch!(
                 gpu,
@@ -573,12 +521,49 @@ impl<'a> GpuForest<'a> {
             input_width *= 2;
             groups /= 2;
         }
+        Ok([values, lengths])
+    }
+
+    fn write_product(
+        &self,
+        gpu: &Session<'_>,
+        kernels: &Kernels<'_>,
+        leaves: Leaves,
+        [values, lengths]: [u64; 2],
+    ) -> Result<(), String> {
+        let Self {
+            size,
+            batch,
+            capacity,
+            leafcap,
+            ..
+        } = *self;
+        let scratch_status = self.leaf_status.address();
         let out = self.binary.address();
         let meta = out + u64::from(capacity) * u64::from(batch) * 4;
+        let grid = [(batch * capacity).div_ceil(BLOCK), 1, 1];
+        if let Leaves::OddPrime(exponents) = leaves {
+            return launch!(
+                gpu,
+                &kernels.product_output_shifted,
+                grid,
+                BLOCK,
+                values,
+                lengths,
+                scratch_status,
+                leafcap,
+                out,
+                capacity,
+                meta,
+                batch,
+                exponents,
+                size
+            );
+        }
         launch!(
             gpu,
             &kernels.product_output,
-            [(batch * capacity).div_ceil(BLOCK), 1, 1],
+            grid,
             BLOCK,
             values,
             lengths,
@@ -668,38 +653,71 @@ impl<'a> GpuForest<'a> {
     }
 }
 
-fn gpu_time(
+fn power_of_two_ab(
     gpu: &Session<'_>,
-    input: &Buffer<'_, u32>,
-    parents: &[u32],
-    output: &Buffer<'_, u32>,
-    output_words: usize,
-    compute: impl Fn() -> Result<(), String>,
-    check: impl Fn(&[u32]) -> Result<(), String>,
-) -> Result<[f64; 3], String> {
-    let mut actual = vec![0; output_words];
-    gpu.write(input, parents)?;
-    compute()?;
-    gpu.download_into(output, &mut actual)?;
-    check(&actual)?;
-    let mut samples = [[0.; 3]; REPEATS];
-    for [device, returned, full] in &mut samples {
-        let ((), elapsed, _) = gpu.timed(&compute)?;
-        *device = elapsed;
-        let now = Instant::now();
-        compute()?;
-        gpu.download_into(output, &mut actual)?;
-        *returned = now.elapsed().as_secs_f64() * 1000.;
-        check(&actual)?;
-        let now = Instant::now();
-        gpu.write(input, parents)?;
-        compute()?;
-        gpu.download_into(output, &mut actual)?;
-        *full = now.elapsed().as_secs_f64() * 1000.;
-        check(&actual)?;
+    kernels: &Kernels<'_>,
+    forest: &GpuForest<'_>,
+    fixture: &Fixture,
+    expected: &[Vec<u32>],
+    spf: u64,
+    assembly: Assembly<'_, '_>,
+) -> Result<[[f64; 6]; 2], String> {
+    let source = forest.exponents.address();
+    let variants = [Leaves::Prime(source), Leaves::OddPrime(source)];
+    let labels = ["GPU full prime product", "GPU odd prime product with shift"];
+    let compute = |leaves| {
+        forest.compute_hooks(gpu, kernels)?;
+        forest.compute_exponents(gpu, kernels, spf)?;
+        forest.product_tree(gpu, kernels, leaves, assembly)
+    };
+    let mut actual = vec![0; (forest.capacity as usize + 2) * fixture.batch];
+    let read = |actual: &mut [u32]| gpu.download_into(&forest.binary, actual);
+    gpu.write(&forest.parents, &fixture.parents)?;
+    for (leaves, label) in variants.into_iter().zip(labels) {
+        compute(leaves)?;
+        read(&mut actual)?;
+        forest.check_binary(&actual, expected, label)?;
     }
-    Ok(std::array::from_fn(|column| {
-        median(samples.map(|row| row[column]))
+
+    let mut samples = [[[0.; 6]; 2]; REPEATS];
+    for (repeat, sample) in samples.iter_mut().enumerate() {
+        // Alternate which variant goes first, with the same buffers and plan.
+        for variant in [repeat % 2, 1 - repeat % 2] {
+            let leaves = variants[variant];
+            let label = labels[variant];
+            let [device, returned, full, output, upload, download] = &mut sample[variant];
+            let ((), elapsed, _) = gpu.timed(|| compute(leaves))?;
+            *device = elapsed;
+            read(&mut actual)?;
+            forest.check_binary(&actual, expected, label)?;
+
+            let now = Instant::now();
+            compute(leaves)?;
+            read(&mut actual)?;
+            *returned = now.elapsed().as_secs_f64() * 1000.;
+            forest.check_binary(&actual, expected, label)?;
+
+            let now = Instant::now();
+            gpu.write(&forest.parents, &fixture.parents)?;
+            *upload = now.elapsed().as_secs_f64() * 1000.;
+            compute(leaves)?;
+            read(&mut actual)?;
+            *full = now.elapsed().as_secs_f64() * 1000.;
+            forest.check_binary(&actual, expected, label)?;
+
+            let root = forest.product_root(gpu, kernels, leaves, assembly)?;
+            *output = gpu
+                .timed(|| forest.write_product(gpu, kernels, leaves, root))?
+                .1;
+            // The event has completed, so this copy does not wait for the product.
+            let now = Instant::now();
+            read(&mut actual)?;
+            *download = now.elapsed().as_secs_f64() * 1000.;
+            forest.check_binary(&actual, expected, label)?;
+        }
+    }
+    Ok(std::array::from_fn(|variant| {
+        std::array::from_fn(|column| median(samples.map(|row| row[variant][column])))
     }))
 }
 
@@ -913,6 +931,42 @@ pub(super) fn run() -> Result<(), String> {
                     |actual| forest.check_binary(actual, &exact, label),
                 )
             };
+            let checked_power_of_two = |method, assembly| {
+                let [
+                    [device, returned, full, output, upload, download],
+                    [
+                        odd_device,
+                        odd_return,
+                        odd_full,
+                        odd_output,
+                        odd_upload,
+                        odd_download,
+                    ],
+                ] = power_of_two_ab(
+                    gpu,
+                    &kernels,
+                    &forest,
+                    &fixture,
+                    &exact,
+                    device_spf.address(),
+                    assembly,
+                )?;
+                let cpu_gmp = direct_ms
+                    .min(tree_ms)
+                    .min(tree_par_ms)
+                    .min(interleave_ms)
+                    .min(interleave_parallel_ms);
+                let removed: u32 = check_exponents
+                    .chunks_exact(size + 1)
+                    .map(|row| row[2].div_ceil(31))
+                    .sum();
+                println!(
+                    "forest-power2 profile={profile} n={size} batch={batch} method={method} removed_leaves={removed} parent_bytes={} binary_bytes={} cpu_gmp={cpu_gmp:.6} base_device={device:.6} base_return={returned:.6} base_full={full:.6} base_output={output:.6} base_h2d={upload:.6} base_d2h={download:.6} odd_device={odd_device:.6} odd_return={odd_return:.6} odd_full={odd_full:.6} odd_output={odd_output:.6} odd_h2d={odd_upload:.6} odd_d2h={odd_download:.6} parity=OK",
+                    size * batch * size_of::<u32>(),
+                    binary_words * size_of::<u32>(),
+                );
+                Ok::<_, String>([device, returned, full])
+            };
             let report = |method: &str,
                           direct: [f64; 3],
                           prime: [f64; 3],
@@ -942,7 +996,11 @@ pub(super) fn run() -> Result<(), String> {
             report(
                 "parallel",
                 checked_time("GPU ordinary parallel", &|| ordinary_tree_gpu(parallel))?,
-                checked_time("GPU prime parallel", &|| prime_tree(parallel))?,
+                if forest.leaf_scan.is_some() {
+                    checked_power_of_two("parallel", parallel)?
+                } else {
+                    checked_time("GPU prime parallel", &|| prime_tree(parallel))?
+                },
                 [0, 0],
                 0.,
             );
@@ -981,7 +1039,11 @@ pub(super) fn run() -> Result<(), String> {
                     report(
                         &format!("ntt-{min_side}"),
                         checked_time("GPU ordinary NTT", &|| ordinary_tree_gpu(ntt))?,
-                        checked_time("GPU prime NTT", &|| prime_tree(ntt))?,
+                        if min_side == 2048 && forest.leaf_scan.is_some() {
+                            checked_power_of_two("ntt-2048", ntt)?
+                        } else {
+                            checked_time("GPU prime NTT", &|| prime_tree(ntt))?
+                        },
                         [ordinary_pairs, prime_pairs],
                         setup,
                     );
@@ -990,4 +1052,55 @@ pub(super) fn run() -> Result<(), String> {
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires an NVIDIA GPU, NVRTC and GMP"]
+    fn forest_power_of_two_limb_boundaries() -> Result<(), String> {
+        let size = 1024;
+        let shifts = [0, 1, 31, 32, 33, 63];
+        let odd_powers = [0, 20, 40];
+        let fixture = fixture("path", size, shifts.len() * odd_powers.len());
+        let gmp = Gmp::load()?;
+        let arithmetic = gmp.word_arithmetic()?;
+        let mut exponents = vec![0; (size + 1) * fixture.batch];
+        let mut expected = Vec::with_capacity(fixture.batch);
+        let factors = shifts.into_iter().flat_map(|shift| {
+            odd_powers
+                .into_iter()
+                .map(move |odd_power| (shift, odd_power))
+        });
+        for (row, (shift, odd_power)) in exponents.chunks_exact_mut(size + 1).zip(factors) {
+            row[2] = shift;
+            row[3] = odd_power;
+            expected.push(forest_cpu::from_exponents(&arithmetic, row, false));
+        }
+
+        with_gpu(SOURCE, |gpu| {
+            let kernels = Kernels::load(gpu)?;
+            let spf = forest_cpu::smallest_prime_factors(size);
+            let prime_count = spf
+                .iter()
+                .enumerate()
+                .skip(2)
+                .filter(|&(p, &small)| p as u32 == small)
+                .count();
+            let forest = GpuForest::new(gpu, &fixture, prime_count)?;
+            gpu.write(&forest.exponents, &exponents)?;
+            let source = forest.exponents.address();
+            for leaves in [Leaves::Prime(source), Leaves::OddPrime(source)] {
+                forest.product_tree(gpu, &kernels, leaves, Assembly::Parallel)?;
+                forest.check_binary(
+                    &gpu.download(&forest.binary)?,
+                    &expected,
+                    "power-of-two limb boundaries",
+                )?;
+            }
+            Ok(())
+        })
+    }
 }

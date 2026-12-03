@@ -1,6 +1,8 @@
 use super::*;
 use crate::neural::{Network, Step};
+mod batch;
 mod dense;
+pub use batch::batch_comparison;
 pub use dense::compare_cublas;
 
 pub struct Measurement {

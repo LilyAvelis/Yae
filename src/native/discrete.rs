@@ -17,7 +17,9 @@ macro_rules! launch {
 
 #[path = "discrete_scale.rs"]
 mod scale_bench;
+pub(super) use scale_bench::polynomial_experiment;
 pub use scale_bench::scale;
+pub(super) use scale_bench::subset_experiment;
 
 pub fn run() -> Result<(), String> {
     let end_to_end = Instant::now();
@@ -513,8 +515,21 @@ fn ntt_product(
     pitch: usize,
     keep: usize,
 ) -> Result<(Vec<u32>, Measurement), String> {
+    ntt_product_mode(gpu, a, b, pitch, keep, false)
+}
+
+fn ntt_product_mode(
+    gpu: &Session<'_>,
+    a: &[u32],
+    b: &[u32],
+    pitch: usize,
+    keep: usize,
+    grouped: bool,
+) -> Result<(Vec<u32>, Measurement), String> {
     let reorder = gpu.kernel(c"ntt_reorder")?;
     let stage = gpu.kernel(c"ntt_stage")?;
+    let reorder_pair = gpu.kernel(c"ntt_reorder_pair")?;
+    let stage_pair = gpu.kernel(c"ntt_stage_pair")?;
     let pointwise = gpu.kernel(c"ntt_pointwise")?;
     let scale_kernel = gpu.kernel(c"ntt_scale")?;
     let len = a.len() + b.len() - 1;
@@ -544,12 +559,51 @@ fn ntt_product(
         pointwise_buffer.address(),
     );
     let submit = measure(gpu, || {
-        launch!(gpu, reorder, full, src_a, aaa, n, log_n, pp)?;
-        launch!(gpu, reorder, full, src_b, bbb, n, log_n, pp)?;
+        if grouped {
+            let mut args = [
+                std::ptr::from_ref(&src_a).cast_mut().cast(),
+                std::ptr::from_ref(&src_b).cast_mut().cast(),
+                std::ptr::from_ref(&aaa).cast_mut().cast(),
+                std::ptr::from_ref(&bbb).cast_mut().cast(),
+                std::ptr::from_ref(&n).cast_mut().cast(),
+                std::ptr::from_ref(&log_n).cast_mut().cast(),
+                std::ptr::from_ref(&pp).cast_mut().cast(),
+            ];
+            unsafe {
+                gpu.launch(
+                    &reorder_pair,
+                    [full as u32, 2, 1],
+                    [TILE as u32, 1, 1],
+                    &mut args,
+                )?;
+            }
+        } else {
+            launch!(gpu, reorder, full, src_a, aaa, n, log_n, pp)?;
+            launch!(gpu, reorder, full, src_b, bbb, n, log_n, pp)?;
+        }
         for s in 0..log_n {
             let half = 1u32 << s;
-            launch!(gpu, stage, half_grid, aaa, forward, n, half, pp)?;
-            launch!(gpu, stage, half_grid, bbb, forward, n, half, pp)?;
+            if grouped {
+                let mut args = [
+                    std::ptr::from_ref(&aaa).cast_mut().cast(),
+                    std::ptr::from_ref(&bbb).cast_mut().cast(),
+                    std::ptr::from_ref(&forward).cast_mut().cast(),
+                    std::ptr::from_ref(&n).cast_mut().cast(),
+                    std::ptr::from_ref(&half).cast_mut().cast(),
+                    std::ptr::from_ref(&pp).cast_mut().cast(),
+                ];
+                unsafe {
+                    gpu.launch(
+                        &stage_pair,
+                        [half_grid as u32, 2, 1],
+                        [TILE as u32, 1, 1],
+                        &mut args,
+                    )?;
+                }
+            } else {
+                launch!(gpu, stage, half_grid, aaa, forward, n, half, pp)?;
+                launch!(gpu, stage, half_grid, bbb, forward, n, half, pp)?;
+            }
         }
         launch!(gpu, pointwise, full, aaa, bbb, tmp, n, pp)?;
         launch!(gpu, reorder, full, tmp, aaa, n, log_n, pp)?;

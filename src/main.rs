@@ -3,6 +3,8 @@ mod benchmark;
 #[cfg(windows)]
 mod cuda;
 #[cfg(windows)]
+mod dao_host;
+#[cfg(windows)]
 mod field;
 #[cfg(windows)]
 mod native;
@@ -10,7 +12,7 @@ mod native;
 mod neural;
 
 use std::env;
-use std::fs;
+mod yae1_file;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -22,12 +24,34 @@ const USAGE: &str = "Usage: yae run <file.yae> <input>...
        yae atlas-series [report.html]
        yae heat2d [width steps]
        yae heat2d-view <output.ppm>
+       yae heat-render-view <output.ppm>
+       yae native <heat-fft|heat-tiles|heat-render>
+       yae native <poisson-residual|session-upload>
+       yae native <vm-specialized|field-replay|neural-batch>
+       yae native <object-link|object-program>
+       yae galagern [命令]
+       yae galagern --html <file|-> [--parser cpu|gpu] [--frame output.bmp] [--query text] [--root id] [--scroll row] [--samples N]
+       yae galagern --browser-api
+       yae galagern --browser-window [--expedition] [--check]
+       yae galagern --browser-window --wikipedia
+       yae galagern --browser-window --wikipedia-full
+       yae galagern --browser-sandbox <check|render|css|js|navigate> [<HTML file>] [--frame output.bmp]
+       yae galagern 查算验 [指令|亮度|批量]
+       yae galagern 通盘开 <卷文件> [命令]
+       yae galagern 通盘映 <快照> <目录库> <查物寻|作物迁|作会开|媒名查|媒名改|媒名添|媒式汇|媒库建> [参数]
+       yae native galagern
+       yae native galagern-table
        yae native <pde|discrete|graph|all>
        yae native <scale-pde|scale-discrete|scale-graph|scale|word>
-       yae native graph-overlay
+       yae native <subset-active|polynomial-grouped>
+       yae native <graph-overlay|graph-rounds|graph-validate|graph-methods|graph-ring>
        yae native index-count
-       yae native index-range
+       yae native <index-range|index-fused|query-diversity>
        yae native <number-atlas|number-add|number-mul|prime-atlas|prime-chain|forest>
+       yae native <number-reuse|number-carry|forest-species>
+       yae native number-add-local
+       yae native forest-factorial-cache
+       yae native <factorial-atlas|prime-compressed>
        yae atlas-compare
        yae atlas-export <stars> <model.yaenet|model.safetensors>
        yae atlas-convert <input> <output>
@@ -53,7 +77,95 @@ fn command() -> Result<u8, (u8, String)> {
             println!("{USAGE}");
             return Ok(0);
         }
+        Some("--build-info") if args.next().is_none() => {
+            println!(
+                "yae {} {} {} galagern={}",
+                env!("CARGO_PKG_VERSION"),
+                env::consts::OS,
+                env::consts::ARCH,
+                env!("YAE_GALAGERN_BUILT_ARTIFACT")
+            );
+            return Ok(0);
+        }
         Some("run") => {}
+        #[cfg(windows)]
+        Some("galagern") => {
+            let first = args.next();
+            if let Some(
+                mode @ ("--browser-api" | "--browser-window" | "--browser-sandbox"
+                | "--browser-worker" | "--browser-probe"),
+            ) = first.as_deref().and_then(|arg| arg.to_str())
+            {
+                return native::galagern_browser(mode, args)
+                    .map(|()| 0)
+                    .map_err(|message| (1, message));
+            }
+            if first.as_deref().is_some_and(|arg| arg == "--html") {
+                return native::galagern_html(args)
+                    .map(|()| 0)
+                    .map_err(|message| (1, message));
+            }
+            if first.as_ref().is_some_and(|arg| arg == "查算验") && args.len() <= 1 {
+                let suite = args.next();
+                let suite = suite
+                    .as_deref()
+                    .map(|argument| argument.to_str().unwrap_or(""));
+                return native::galagern_math_bench(suite)
+                    .map(|()| 0)
+                    .map_err(|message| (1, message));
+            }
+            if first.as_deref().is_some_and(|arg| arg == "作媒服") && args.len() == 0 {
+                return native::galagern_media_worker()
+                    .map(|()| 0)
+                    .map_err(|message| (1, message));
+            }
+            if first.as_deref().is_some_and(|arg| arg == "通盘映") {
+                let items: Vec<_> = args.collect();
+                let action = match items.get(2).and_then(|arg| arg.to_str()) {
+                    Some("查物寻") if items.len() == 4 => "--lookup",
+                    Some("作物迁") if items.len() == 5 => "--move",
+                    Some("作会开") if items.len() == 3 => "--serve",
+                    Some(command) if items.len() == 3 && command.starts_with('媒') => {
+                        "--dao-media"
+                    }
+                    _ => return Err((2, USAGE.into())),
+                };
+                let trailing = if action == "--dao-media" {
+                    &items[2..]
+                } else {
+                    &items[3..]
+                };
+                let status = dao_host::run(&items[..2], action, trailing)
+                    .map_err(|error| (1, format!("无法启动目录映射：{error}")))?;
+                return Ok(status
+                    .code()
+                    .and_then(|code| u8::try_from(code).ok())
+                    .unwrap_or(1));
+            }
+            let (volume, command) = if first.as_deref().is_some_and(|arg| arg == "通盘开") {
+                let Some(path) = args.next() else {
+                    return Err((2, USAGE.into()));
+                };
+                (Some(path), args.next())
+            } else {
+                (None, first)
+            };
+            if args.len() != 0 {
+                return Err((2, USAGE.into()));
+            }
+            let command = command
+                .as_deref()
+                .map(|text| text.to_str().ok_or((2, "命令必须是有效的 UTF-8".into())))
+                .transpose()?;
+            return native::galagern_cli(volume.as_deref().map(Path::new), command)
+                .map_err(|message| (1, message));
+        }
+        #[cfg(windows)]
+        Some("heat-render-view") if args.len() == 1 => {
+            return native::heat_render_preview(Path::new(&args.next().unwrap()))
+                .map(|()| 0)
+                .map_err(|message| (1, message));
+        }
         #[cfg(windows)]
         Some("heat2d-view") if args.len() == 1 => {
             return native::heat::view(Path::new(&args.next().unwrap()))
@@ -261,15 +373,11 @@ fn command() -> Result<u8, (u8, String)> {
 }
 
 fn run(path: &Path, inputs: &[u32]) -> Result<u8, String> {
-    let atlas = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    if atlas.len() < 20 || !(atlas.len() - 12).is_multiple_of(8) {
-        return Err("Expected a 12-byte header and one or more 8-byte cells".into());
+    if inputs.len() > 65_536 {
+        return Err("Prototype limit is 65,536 inputs".into());
     }
-    if (atlas.len() - 12) / 8 > 1_048_576 || inputs.len() > 65_536 {
-        return Err("Prototype limit is 1,048,576 cells and 65,536 inputs".into());
-    }
-
-    let results = execute(&atlas, inputs)?;
+    let atlas = yae1_file::Atlas::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let results = execute(atlas.bytes(), inputs)?;
     let mut failed = false;
     for (input, [status, value, steps]) in inputs.iter().zip(results) {
         let message = match status {

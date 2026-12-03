@@ -47,3 +47,35 @@ extern "C" __global__ void count_above(const float* field, unsigned size, float 
     unsigned total = __syncthreads_count(i < size && field[i] > threshold);
     if (threadIdx.x == 0 && total) atomicAdd(count, total);
 }
+
+// The tile keeps exactly the halo needed for this group of up to eight steps.
+// Each step shrinks the valid square by one cell on every side.
+extern "C" __global__ void heat_time_tile(const float* src, float* dst, unsigned shift, unsigned steps) {
+    __shared__ float first[32 * 32], second[32 * 32];
+    const unsigned pitch = 16 + 2 * steps;
+    const unsigned mask = (1u << shift) - 1;
+    const unsigned x0 = blockIdx.x * 16, y0 = blockIdx.y * 16;
+    for (unsigned i = threadIdx.x; i < pitch * pitch; i += blockDim.x) {
+        const unsigned x = (x0 + i % pitch - steps) & mask;
+        const unsigned y = (y0 + i / pitch - steps) & mask;
+        first[i] = src[(y << shift) + x];
+    }
+    __syncthreads();
+    float* current = first;
+    float* next = second;
+    for (unsigned step = 1; step <= steps; ++step) {
+        const unsigned side = pitch - 2 * step;
+        for (unsigned i = threadIdx.x; i < side * side; i += blockDim.x) {
+            const unsigned at = (i / side + step) * pitch + i % side + step;
+            const float neighbors = current[at - 1] + current[at + 1]
+                + current[at - pitch] + current[at + pitch];
+            next[at] = 0.5f * current[at] + 0.125f * neighbors;
+        }
+        __syncthreads();
+        float* previous = current;
+        current = next;
+        next = previous;
+    }
+    const unsigned x = threadIdx.x % 16, y = threadIdx.x / 16;
+    dst[((y0 + y) << shift) + x0 + x] = current[(y + steps) * pitch + x + steps];
+}

@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DAO FS · Два дерева</title>
+<style>
+:root{color-scheme:dark;font:15px system-ui;background:#0b1019;color:#eef5ff}
+body{margin:0;overflow:hidden}
+canvas{width:100vw;height:100vh;display:block;cursor:grab;touch-action:none}
+canvas:active{cursor:grabbing}
+header,footer,#tip{position:fixed;pointer-events:none}
+header{top:24px;left:26px}
+h1{font-size:clamp(24px,4vw,42px);margin:0 0 6px;letter-spacing:-.04em}
+p{margin:6px 0;color:#b5c2d6}
+nav{display:flex;gap:8px;margin-top:16px;pointer-events:auto}
+button{background:#172435;border:1px solid #40516a;border-radius:8px;padding:7px 12px;color:inherit;cursor:pointer}
+button[aria-pressed=true]{background:#314561}
+footer{bottom:20px;left:26px;right:18px;color:#b5c2d6}
+#tip{display:none;background:#101c2d;border:1px solid #40516a;border-radius:9px;padding:9px 12px;max-width:250px}
+[hidden]{display:none!important}
+body.types-open{overflow:auto}
+body.types-open header{position:relative;top:auto;left:auto;padding:24px 26px}
+#types{max-width:1050px;padding:0 26px 32px;margin:auto}
+#types h2{margin:0 0 6px;font-size:24px}
+#chart{display:grid;gap:7px;margin:18px 0 25px}
+.bar-row{display:grid;grid-template-columns:minmax(85px,160px) 1fr minmax(75px,110px);align-items:center;gap:12px}
+.bar-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bar-value{text-align:right;font-variant-numeric:tabular-nums}
+.bar{display:flex;background:#182536;height:12px;border-radius:8px;overflow:hidden}
+.bar-c{background:#64dec8}.bar-d{background:#ffb36f}
+#type-filter{margin:16px 0 8px;padding:8px 10px;width:min(100%,280px);border:1px solid #40516a;background:#111b2a;color:inherit;border-radius:7px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:6px 9px;border-bottom:1px solid #202b3a}
+th:first-child,td:first-child{text-align:left;overflow-wrap:anywhere}
+.c-text{color:#64dec8}.d-text{color:#ffb36f}
+@media(max-width:600px){nav{flex-wrap:wrap}.bar-row{grid-template-columns:minmax(55px,95px) 1fr minmax(58px,72px);gap:7px}#types{padding-inline:16px}}
+</style>
+<canvas aria-label="Трёхмерные деревья каталогов дисков C и D"></canvas>
+<header><h1>Два дерева DAO FS</h1><p id="summary"></p><nav aria-label="Выбор диска">
+<button data-view="-1" aria-pressed="true">Оба диска</button>
+<button data-view="0" aria-pressed="false">● C:</button>
+<button data-view="1" aria-pressed="false">● D:</button>
+<button id="layout" aria-pressed="true">Живое дерево</button>
+<button id="reset">Сбросить вид</button>
+</nav></header>
+<section id="types" hidden>
+<h2>Типы файлов</h2><p id="types-total"></p>
+<p>Двенадцать самых распространённых групп · <span class="c-text">C:</span> · <span class="d-text">D:</span></p>
+<div id="chart" aria-label="Диаграмма количества файлов"></div>
+<label for="type-filter">Найти расширение</label><br><input id="type-filter" placeholder="Например, jpg">
+<p id="filtered-total" aria-live="polite"></p>
+<table><thead><tr><th scope="col">Расширение</th><th scope="col" class="c-text">C:</th><th scope="col" class="d-text">D:</th><th scope="col">Всего</th></tr></thead><tbody id="type-rows"></tbody></table>
+</section>
+<footer>Перетяни, чтобы повернуть · Колесо меняет масштаб · Наведи на узел, чтобы увидеть размер ветви<br>Показаны крупные ветви до девятого уровня. Нижние уровни учтены в размерах ветвей.</footer>
+<div id="tip"></div>
+<script>
+const snapshot = __SNAPSHOT__;
+const canvas = document.querySelector("canvas"), ctx = canvas.getContext("2d");
+const tip = document.querySelector("#tip"), color = ["#64dec8", "#ffb36f"];
+const number = new Intl.NumberFormat("ru");
+document.querySelector("#summary").textContent = snapshot.totals.map(([files, dirs], i) =>
+    `${i ? "D:" : "C:"} ${number.format(files)} файлов · ${number.format(dirs)} каталогов`).join("  /  ");
+let yaw = -.3, pitch = .26, zoom = 1, view = -1, drag = null, points = [], organic = true;
+let typesOpen = false;
+const typeSection = document.querySelector("#types");
+const typeFilter = document.querySelector("#type-filter");
+const typeButton = document.createElement("button");
+typeButton.textContent = "Типы файлов";
+typeButton.setAttribute("aria-pressed","false");
+if (snapshot.fileTypes) document.querySelector("nav").append(typeButton);
+function drawTypes() {
+    const value = ([,c,d]) => view < 0 ? c+d : view === 0 ? c : d;
+    const sorted = snapshot.fileTypes.filter(row => value(row)>0).sort((a,b)=>value(b)-value(a));
+    const total = sorted.reduce((sum,row)=>sum+value(row),0);
+    document.querySelector("#types-total").textContent =
+        `${number.format(total)} файлов · ${number.format(sorted.length)} групп, включая файлы без расширения`;
+    const chart = document.querySelector("#chart");
+    chart.replaceChildren();
+    for (const row of sorted.slice(0,12)) {
+        const [ext,c,d]=row;
+        const line=document.createElement("div"); line.className="bar-row";
+        const label=document.createElement("span"); label.className="bar-label";
+        label.textContent=ext ? "."+ext : "Без расширения";
+        label.title=label.textContent;
+        const bar=document.createElement("div"); bar.className="bar";
+        for (const [amount, cls] of [[view===1?0:c,"bar-c"],[view===0?0:d,"bar-d"]]) {
+            const segment=document.createElement("span"); segment.className=cls;
+            segment.style.width=(amount*100/value(sorted[0]))+"%";bar.append(segment);
+        }
+        const count=document.createElement("span");count.className="bar-value";
+        count.textContent=number.format(value(row));line.append(label,bar,count);chart.append(line);
+    }
+    const query=typeFilter.value.trim().toLocaleLowerCase().replace(/^\./,"");
+    const filtered=sorted.filter(([ext])=>(ext.toLocaleLowerCase()||"без расширения").includes(query));
+    document.querySelector("#filtered-total").textContent=`${number.format(filtered.length)} групп в списке`;
+    const rows=document.createDocumentFragment();
+    const format = value => number.format(value);
+    for (const [ext,c,d] of filtered) {
+        const tr=document.createElement("tr");
+        for (const label of [ext?"."+ext:"Без расширения",format(c),format(d),format(c+d)]) {
+            const td=document.createElement("td");td.textContent=label;tr.append(td);
+        }
+        rows.append(tr);
+    }
+    document.querySelector("#type-rows").replaceChildren(rows);
+}
+typeButton.onclick=()=>{
+    typesOpen=!typesOpen;
+    typeButton.textContent=typesOpen?"3D-дерево":"Типы файлов";
+    typeButton.setAttribute("aria-pressed",String(typesOpen));
+    document.body.classList.toggle("types-open",typesOpen);
+    typeSection.hidden=!typesOpen;
+    for (const selector of ["canvas","footer","#layout","#reset"])
+        document.querySelector(selector).hidden=typesOpen;
+    tip.style.display="none";
+    if(typesOpen) drawTypes(); else render();
+};
+typeFilter.oninput=drawTypes;
+const branches = snapshot.nodes.map(() => []);
+snapshot.nodes.forEach((n,i)=>{if(n[3]>=0) branches[n[3]].push(i);});
+for(const siblings of branches) siblings.sort((a,b)=>
+    (snapshot.nodes[b][7]+snapshot.nodes[b][8])-(snapshot.nodes[a][7]+snapshot.nodes[a][8]));
+const trees = [];
+snapshot.nodes.forEach((n,i)=>{
+    const [, , , parent, drive, depth, , files, dirs] = n;
+    if(parent<0){trees[i]={x:drive?265:-265,y:0,z:0,angle:0};return;}
+    const from=trees[parent], siblings=branches[parent];
+    const rank=siblings.indexOf(i), peer=siblings.length;
+    const fraction=(files+dirs)/(snapshot.nodes[parent][7]+snapshot.nodes[parent][8]);
+    const angle=depth===1
+        ? -Math.PI*.5 + rank*2.39996
+        : from.angle + (rank%2 ? 1 : -1) * Math.ceil(rank/2)*Math.min(.58,2.8/peer) + Math.sin(i*2.39996)*.21;
+    const mass=Math.log10(files+dirs+1);
+    const length=(19+10*mass+33*Math.sqrt(fraction))/(1+.16*(depth-1));
+    const spread=depth===1?.76:Math.min(.86,.56+rank*.035);
+    trees[i]={
+        x:from.x+Math.cos(angle)*length*spread,
+        y:from.y+length*Math.sqrt(1-spread*spread),
+        z:from.z+Math.sin(angle)*length*spread-15*Math.sqrt(fraction),
+        angle,
+    };
+});
+function render() {
+    const w = canvas.clientWidth, h = canvas.clientHeight, dpr = devicePixelRatio;
+    if (canvas.width !== Math.round(w*dpr) || canvas.height !== Math.round(h*dpr)) {
+        canvas.width = Math.round(w*dpr); canvas.height = Math.round(h*dpr);
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0,0,w,h);
+    const cx = view < 0 ? 0 : (view ? 265 : -265);
+    const scale = Math.min(w / (view < 0 ? 1060 : 620), h / 580) * zoom;
+    points = snapshot.nodes.map((node, i) => {
+        const [radialX,radialY,radialZ,parent,drive,depth,self,files,dirs] = node;
+        const {x,y,z}=organic?trees[i]:{x:radialX,y:radialY,z:radialZ};
+        const dx = x-cx, dy = y-113;
+        const xx = dx*Math.cos(yaw)+z*Math.sin(yaw), zz = z*Math.cos(yaw)-dx*Math.sin(yaw);
+        const yy = dy*Math.cos(pitch)-zz*Math.sin(pitch), d = zz*Math.cos(pitch)+dy*Math.sin(pitch);
+        const factor = 770 / Math.max(250, 830+d);
+        return {x:w*.5+xx*scale*factor,y:h*.56-yy*scale*factor,d,parent,drive,depth,self,files,dirs,i,visible:view<0||view===drive};
+    });
+    const order = points.filter(p=>p.visible).sort((a,b)=>b.d-a.d);
+    for (const p of order) {
+        if (p.parent < 0) continue;
+        const from = points[p.parent];
+        ctx.globalAlpha = .22 + .35/(1+p.depth);
+        ctx.strokeStyle = color[p.drive];
+        ctx.lineWidth = organic ? Math.min(8,.45+Math.pow(Math.log10(p.files+p.dirs+1),1.65)*.28)
+            : Math.min(3, .35+Math.log10(p.files+1)*.38);
+        ctx.lineCap="round";
+        ctx.beginPath(); ctx.moveTo(from.x,from.y);
+        if(organic){
+            const dy=p.y-from.y, dx=p.x-from.x;
+            ctx.bezierCurveTo(from.x+dx*.16,from.y+dy*.58,from.x+dx*.77,p.y-dy*.12,p.x,p.y);
+        } else ctx.lineTo(p.x,p.y);
+        ctx.stroke();
+    }
+    for (const p of order) {
+        ctx.globalAlpha = p.depth ? .76 : 1;
+        ctx.fillStyle = color[p.drive];
+        ctx.beginPath(); ctx.arc(p.x,p.y,p.depth ? Math.max(1.4, Math.log10(p.files+2)*.77) : 8,0,Math.PI*2); ctx.fill();
+        if (!p.depth) { ctx.font="bold 18px system-ui"; ctx.fillText(p.drive ? "D:" : "C:",p.x+13,p.y+6); }
+    }
+    ctx.globalAlpha=1;
+}
+canvas.onpointerdown = e => { drag=[e.clientX,e.clientY]; tip.style.display="none"; canvas.setPointerCapture(e.pointerId); };
+canvas.onpointerup = canvas.onpointercancel = () => { drag=null; };
+canvas.onpointermove = e => {
+    if (drag) {
+        yaw += (e.clientX-drag[0])*.009;
+        pitch = Math.max(-1.4,Math.min(1.4,pitch+(e.clientY-drag[1])*.009));
+        drag=[e.clientX,e.clientY]; render(); return;
+    }
+    let best, distance=100;
+    for (const p of points) {
+        if (!p.visible) continue;
+        const d=(p.x-e.clientX)**2+(p.y-e.clientY)**2;
+        if (d<distance) { best=p; distance=d; }
+    }
+    tip.style.display=best?"block":"none";
+    if (best) {
+        tip.textContent=`${best.drive?"D:":"C:"} · уровень ${best.depth} · ${number.format(best.files)} файлов и ${number.format(best.dirs)} каталогов в ветви`;
+        tip.style.left=Math.max(0,Math.min(innerWidth-275,e.clientX+14))+"px";
+        tip.style.top=Math.max(0,Math.min(innerHeight-75,e.clientY+14))+"px";
+    }
+};
+canvas.onpointerleave = () => { tip.style.display="none"; };
+canvas.addEventListener("wheel",e=>{e.preventDefault(); zoom=Math.max(.3,Math.min(6,zoom*Math.exp(-e.deltaY*.001))); render();},{passive:false});
+for (const button of document.querySelectorAll("[data-view]")) button.onclick=()=>{
+    view=Number(button.dataset.view); zoom=1;
+    for (const item of document.querySelectorAll("[data-view]")) item.setAttribute("aria-pressed",String(item===button));
+    if(typesOpen) drawTypes(); else render();
+};
+document.querySelector("#reset").onclick=()=>{yaw=-.3;pitch=.26;zoom=1;render();};
+document.querySelector("#layout").onclick=e=>{
+    organic=!organic;
+    e.currentTarget.setAttribute("aria-pressed",String(organic));
+    e.currentTarget.textContent=organic?"Живое дерево":"Уровни дерева";
+    zoom=1;
+    render();
+};
+window.addEventListener("resize",()=>{if(!typesOpen) render();});
+if(snapshot.fileTypes && location.hash==="#file-types") typeButton.onclick();
+else render();
+</script>
+</html>

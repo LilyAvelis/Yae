@@ -2,9 +2,51 @@
 name = "yae"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
+
+[[test]]
+name = "galagern_device_host"
+path = "galagern/device/src/lib.rs"
 
 [target.'cfg(windows)'.dependencies]
+scraper = { version = "0.29.0", default-features = false }
+ego-tree = "0.11.1"
+html5ever = "0.40.1"
+cssparser = "0.38.0"
+rquickjs = "0.15.0"
+taffy = { version = "0.10.1", default-features = false, features = ["std", "taffy_tree", "block_layout", "flexbox", "grid", "content_size"] }
 libloading = "0.8.9"
+memchr = "2.8"
 safetensors = "0.8.0"
 tempfile = "3.27"
 rayon = "1.12"
+rustfft = "6.4"
+windows = { version = "0.62.2", features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Imaging",
+    "Win32_Security",
+    "Win32_System_Com",
+] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Environment",
+    "Win32_System_ErrorReporting",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+serde_json = "1.0"

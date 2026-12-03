@@ -29,10 +29,9 @@ __device__ __forceinline__ unsigned forest_leaf_power(unsigned p,unsigned* k) {
     return word;
 }
 
-extern "C" __global__ void forest_leaf_count(const unsigned* exponents,unsigned n,
-                                               unsigned long long* offsets,
-                                               unsigned long long* tile_sums,
-                                               unsigned* status) {
+template<bool odd_only>
+__device__ __forceinline__ void forest_count_leaves(const unsigned* exponents,unsigned n,
+    unsigned long long* offsets,unsigned long long* tile_sums,unsigned* status) {
     __shared__ unsigned long long scan[256];
     unsigned lane=threadIdx.x, p=blockIdx.x*256u+lane, forest=blockIdx.y;
     unsigned long long stride=(unsigned long long)n+1u;
@@ -41,7 +40,7 @@ extern "C" __global__ void forest_leaf_count(const unsigned* exponents,unsigned 
     if((unsigned long long)p<stride) {
         unsigned e=exponents[(unsigned long long)forest*stride+p];
         if((p<2u && e) || e>n) atomicOr(status+forest,1u);
-        if(p>=2u && e && e<=n) {
+        if(p>=(odd_only?3u:2u) && e && e<=n) {
             unsigned k; forest_leaf_power(p,&k);
             count=((unsigned long long)e+k-1u)/k;
         }
@@ -54,6 +53,16 @@ extern "C" __global__ void forest_leaf_count(const unsigned* exponents,unsigned 
     }
     if((unsigned long long)p<stride) offsets[(unsigned long long)forest*stride+p]=scan[lane]-count;
     if(lane==255u)tile_sums[(unsigned long long)forest*tiles+blockIdx.x]=scan[lane];
+}
+
+extern "C" __global__ void forest_leaf_count(const unsigned* exponents,unsigned n,
+    unsigned long long* offsets,unsigned long long* tile_sums,unsigned* status) {
+    forest_count_leaves<false>(exponents,n,offsets,tile_sums,status);
+}
+
+extern "C" __global__ void forest_leaf_count_odd(const unsigned* exponents,unsigned n,
+    unsigned long long* offsets,unsigned long long* tile_sums,unsigned* status) {
+    forest_count_leaves<true>(exponents,n,offsets,tile_sums,status);
 }
 
 extern "C" __global__ void forest_leaf_offsets(const unsigned long long* tile_sums,
@@ -83,14 +92,13 @@ extern "C" __global__ void forest_leaf_offsets(const unsigned long long* tile_su
     if(lane==0 && carry>leafcap)atomicOr(status+forest,2u);
 }
 
-extern "C" __global__ void forest_leaf_emit(const unsigned* exponents,unsigned n,
-                                              const unsigned long long* offsets,
-                                              const unsigned long long* tile_offsets,
-                                              unsigned* values,unsigned* lengths,
-                                              unsigned leafcap,const unsigned* status) {
+template<bool odd_only>
+__device__ __forceinline__ void forest_emit_leaves(const unsigned* exponents,unsigned n,
+    const unsigned long long* offsets,const unsigned long long* tile_offsets,
+    unsigned* values,unsigned* lengths,unsigned leafcap,const unsigned* status) {
     unsigned lane=threadIdx.x, p=blockIdx.x*256u+lane, forest=blockIdx.y;
     unsigned long long stride=(unsigned long long)n+1u;
-    if(status[forest] || p<2u || (unsigned long long)p>=stride)return;
+    if(status[forest] || p<(odd_only?3u:2u) || (unsigned long long)p>=stride)return;
     unsigned e=exponents[(unsigned long long)forest*stride+p];
     if(!e)return;
     unsigned tiles=(unsigned)((stride+255u)/256u), k;
@@ -114,4 +122,16 @@ extern "C" __global__ void forest_leaf_emit(const unsigned* exponents,unsigned n
         digits[2u*at]=word&65535u; digits[2u*at+1u]=word>>16;
         sizes[at]=word>>16?2u:1u;
     }
+}
+
+extern "C" __global__ void forest_leaf_emit(const unsigned* exponents,unsigned n,
+    const unsigned long long* offsets,const unsigned long long* tile_offsets,
+    unsigned* values,unsigned* lengths,unsigned leafcap,const unsigned* status) {
+    forest_emit_leaves<false>(exponents,n,offsets,tile_offsets,values,lengths,leafcap,status);
+}
+
+extern "C" __global__ void forest_leaf_emit_odd(const unsigned* exponents,unsigned n,
+    const unsigned long long* offsets,const unsigned long long* tile_offsets,
+    unsigned* values,unsigned* lengths,unsigned leafcap,const unsigned* status) {
+    forest_emit_leaves<true>(exponents,n,offsets,tile_offsets,values,lengths,leafcap,status);
 }

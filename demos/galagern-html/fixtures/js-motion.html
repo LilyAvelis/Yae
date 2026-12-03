@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Движение карточки</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #e9eee9; color: #1d3533; font-family: system-ui; }
+  main { padding: 48px; }
+  h1 { margin: 0; font-size: 32px; line-height: 48px; }
+  .stage { width: 292px; height: 164px; margin-top: 24px; position: relative; overflow: hidden; background: #dee9e4; }
+  .card { position: absolute; left: 16px; top: 24px; width: 224px; height: 104px; padding: 20px; border: 2px solid #134f4b; border-radius: 12px; background: #26726b; color: #ffffff; }
+  .card strong { font-size: 22px; }
+  .card p { font-size: 14px; margin: 4px 0 0; }
+  button { display: block; width: 292px; margin-top: 20px; padding: 9px 16px; border-radius: 8px; border: 1px solid #9aada3; background: #fafcf8; color: #24413a; text-align: center; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Движение карточки</h1>
+  <section class="stage">
+    <article id="motion-card" class="card" data-yae-animate>
+      <strong>Маяк на рейде</strong>
+      <p>Огни восточного канала включены.</p>
+    </article>
+  </section>
+  <button id="play" type="button">Переместить карточку</button>
+</main>
+<script>
+  const card = document.querySelector("#motion-card");
+  document.getElementById("play").addEventListener("click", () => {
+    card.animate(
+      [
+        { transform: "translateX(0px)", opacity: 1 },
+        { transform: "translateX(96px)", opacity: 0.5 }
+      ],
+      { duration: 400, easing: "linear", fill: "forwards" }
+    );
+  });
+</script>
+</body>
+</html>

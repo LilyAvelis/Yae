@@ -371,39 +371,56 @@ fn execute_inner(
 struct Events<'a> {
     start: Handle,
     end: Handle,
-    record: Symbol<'a, unsafe extern "system" fn(Handle, Handle) -> c_int>,
-    synchronize: Symbol<'a, unsafe extern "system" fn(Handle) -> c_int>,
-    elapsed: Symbol<'a, unsafe extern "system" fn(*mut f32, Handle, Handle) -> c_int>,
+    stream: Handle,
+    record: unsafe extern "system" fn(Handle, Handle) -> c_int,
+    synchronize: unsafe extern "system" fn(Handle) -> c_int,
+    elapsed: unsafe extern "system" fn(*mut f32, Handle, Handle) -> c_int,
+    destroy: unsafe extern "system" fn(Handle) -> c_int,
+    _library: std::marker::PhantomData<&'a Library>,
 }
 
 impl<'a> Events<'a> {
+    /// The owning CUDA context must be current during creation, use, and drop.
     unsafe fn new(cuda: &'a Library) -> Result<Self, String> {
-        // Events live in the current context and are released when it is destroyed.
+        unsafe { Self::new_on_stream(cuda, ptr::null_mut()) }
+    }
+
+    /// The owning CUDA context must be current during creation, use, and drop.
+    /// The stream must belong to that context and stay valid through recording.
+    unsafe fn new_on_stream(cuda: &'a Library, stream: Handle) -> Result<Self, String> {
         unsafe {
             let create = symbol::<unsafe extern "system" fn(*mut Handle, c_uint) -> c_int>(
                 cuda,
                 b"cuEventCreate\0",
             )?;
-            let record = symbol(cuda, b"cuEventRecord\0")?;
-            let synchronize = symbol(cuda, b"cuEventSynchronize\0")?;
-            let elapsed = symbol(cuda, b"cuEventElapsedTime\0")?;
-            let (mut start, mut end) = (ptr::null_mut(), ptr::null_mut());
-            check(create(&mut start, 0), "cuEventCreate (start)")?;
-            check(create(&mut end, 0), "cuEventCreate (end)")?;
-            Ok(Self {
-                start,
-                end,
-                record,
-                synchronize,
-                elapsed,
-            })
+            Self {
+                start: ptr::null_mut(),
+                end: ptr::null_mut(),
+                stream,
+                record: *symbol(cuda, b"cuEventRecord\0")?,
+                synchronize: *symbol(cuda, b"cuEventSynchronize\0")?,
+                elapsed: *symbol(cuda, b"cuEventElapsedTime\0")?,
+                destroy: *symbol(cuda, b"cuEventDestroy_v2\0")?,
+                _library: std::marker::PhantomData,
+            }
+            .create_pair(|event| create(event, 0))
         }
     }
 
+    fn create_pair(mut self, mut create: impl FnMut(&mut Handle) -> c_int) -> Result<Self, String> {
+        let mut create_event = |name| {
+            let mut event = ptr::null_mut();
+            check(create(&mut event), name)?;
+            Ok::<_, String>(event)
+        };
+        self.start = create_event("cuEventCreate (start)")?;
+        self.end = create_event("cuEventCreate (end)")?;
+        Ok(self)
+    }
+
     fn record(&self, event: Handle) -> Result<(), String> {
-        // Use the same default stream as the kernel and copies.
         check(
-            unsafe { (self.record)(event, ptr::null_mut()) },
+            unsafe { (self.record)(event, self.stream) },
             "cuEventRecord",
         )
     }
@@ -423,5 +440,97 @@ impl<'a> Events<'a> {
             unsafe { (self.synchronize)(self.end) },
             "cuEventSynchronize",
         )
+    }
+}
+
+impl Drop for Events<'_> {
+    fn drop(&mut self) {
+        for event in [self.end, self.start] {
+            if !event.is_null() {
+                // CUDA defers releasing a recorded event until pending work completes.
+                unsafe { (self.destroy)(event) };
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod event_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static DESTROYED: RefCell<Vec<Handle>> = const { RefCell::new(Vec::new()) };
+        static RECORDED: RefCell<Vec<(Handle, Handle)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    unsafe extern "system" fn destroy(event: Handle) -> c_int {
+        DESTROYED.with_borrow_mut(|events| events.push(event));
+        0
+    }
+
+    unsafe extern "system" fn record(event: Handle, stream: Handle) -> c_int {
+        RECORDED.with_borrow_mut(|events| events.push((event, stream)));
+        0
+    }
+
+    unsafe extern "system" fn synchronize(_event: Handle) -> c_int {
+        0
+    }
+
+    unsafe extern "system" fn elapsed(result: *mut f32, _start: Handle, _end: Handle) -> c_int {
+        unsafe { result.write(4.0) };
+        0
+    }
+
+    fn events(stream: Handle) -> Events<'static> {
+        Events {
+            start: ptr::null_mut(),
+            end: ptr::null_mut(),
+            stream,
+            record,
+            synchronize,
+            elapsed,
+            destroy,
+            _library: std::marker::PhantomData,
+        }
+    }
+
+    #[test]
+    fn second_create_failure_destroys_only_the_created_event() {
+        let start = ptr::without_provenance_mut(1);
+        let end = ptr::without_provenance_mut(2);
+        let mut results = [(start, 0), (end, 2)].into_iter();
+        let result = events(ptr::null_mut()).create_pair(|out| {
+            let (handle, code) = results.next().unwrap();
+            *out = handle;
+            code
+        });
+
+        assert!(matches!(result, Err(error) if error == "cuEventCreate (end) failed (2)"));
+        assert_eq!(DESTROYED.take(), [start]);
+    }
+
+    #[test]
+    fn both_events_are_recorded_on_the_selected_stream_and_destroyed_once() {
+        let start = ptr::without_provenance_mut(1);
+        let end = ptr::without_provenance_mut(2);
+        let stream = ptr::without_provenance_mut(3);
+        let mut handles = [start, end].into_iter();
+        let events = events(stream)
+            .create_pair(|out| {
+                *out = handles.next().unwrap();
+                0
+            })
+            .unwrap();
+
+        events.record(events.start).unwrap();
+        events.record(events.end).unwrap();
+        events.wait().unwrap();
+        assert_eq!(events.elapsed().unwrap(), Duration::from_millis(4));
+        assert_eq!(RECORDED.take(), [(start, stream), (end, stream)]);
+        assert!(DESTROYED.with_borrow(Vec::is_empty));
+        drop(events);
+        assert_eq!(DESTROYED.take(), [end, start]);
     }
 }

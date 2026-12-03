@@ -1,5 +1,5 @@
 use crate::cuda::native::{Buffer, Kernel, Session};
-use crate::native::number_mul::{P1, P2, pow_mod};
+use crate::native::ntt::{P1, P2, pow_mod};
 use std::ffi::c_void;
 
 const BLOCK: u32 = 128;

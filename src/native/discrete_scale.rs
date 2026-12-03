@@ -3,6 +3,14 @@ use rayon::prelude::*;
 
 const REPEATS: usize = 3;
 
+pub(in crate::native) fn subset_experiment() -> Result<(), String> {
+    with_gpu(include_str!("../../native-discrete.cu"), scale_subset)
+}
+
+pub(in crate::native) fn polynomial_experiment() -> Result<(), String> {
+    with_gpu(include_str!("../../native-discrete.cu"), scale_polynomial)
+}
+
 pub fn scale() -> Result<(), String> {
     let start = Instant::now();
     println!(
@@ -222,15 +230,27 @@ fn gpu_subsets(
     cases: &[Vec<u32>],
     bits: usize,
     pitch: usize,
+    active: bool,
 ) -> Result<Vec<Vec<u32>>, String> {
-    let kernel = gpu.kernel(c"shift_or")?;
+    let kernel = gpu.kernel(if active {
+        c"shift_or_active"
+    } else {
+        c"shift_or"
+    })?;
     let words = bits.div_ceil(32);
     let job_span = span(words, pitch);
     let mut start = vec![0u32; job_span * cases.len()];
     start.chunks_exact_mut(job_span).for_each(|job| job[0] = 1);
     let mut source = gpu.upload(&start)?;
-    let mut next = gpu.allocate::<u32>(start.len())?;
-    let weights: Vec<_> = cases.iter().flatten().copied().collect();
+    let mut next = if active {
+        gpu.upload(&vec![0u32; start.len()])?
+    } else {
+        gpu.allocate::<u32>(start.len())?
+    };
+    let mut weights: Vec<_> = cases.iter().flatten().copied().collect();
+    if weights.is_empty() {
+        weights.push(0);
+    }
     let weight_buffer = gpu.upload(&weights)?;
     let ww = weight_buffer.address();
     let (n, pp, ss, rr, bb, jj) = (
@@ -241,23 +261,79 @@ fn gpu_subsets(
         bits as u32,
         cases.len() as u32,
     );
+    let mut max_words = if active {
+        vec![0usize; rr as usize]
+    } else {
+        Vec::new()
+    };
+    let mut bounds = if active {
+        vec![0u32; cases.len() * rr as usize * 2]
+    } else {
+        Vec::new()
+    };
+    if active {
+        for (job, items) in cases.iter().enumerate() {
+            let mut upper = 0usize;
+            for (round, &weight) in items.iter().enumerate() {
+                let previous = upper / 32 + 1;
+                if (weight as usize) < bits {
+                    upper = upper.saturating_add(weight as usize).min(bits - 1);
+                }
+                let count = upper / 32 + 1;
+                let at = (job * rr as usize + round) * 2;
+                bounds[at] = previous as u32;
+                bounds[at + 1] = count as u32;
+                max_words[round] = max_words[round].max(count);
+            }
+        }
+    }
+    if active && bounds.is_empty() {
+        bounds.push(0);
+    }
+    let bounds_buffer = if active {
+        Some(gpu.upload(&bounds)?)
+    } else {
+        None
+    };
     for round in 0..rr {
         let (src, dst) = (source.address(), next.address());
-        launch!(
-            gpu,
-            kernel,
-            (words * cases.len()).div_ceil(TILE),
-            src,
-            dst,
-            ww,
-            n,
-            pp,
-            ss,
-            rr,
-            round,
-            bb,
-            jj
-        )?;
+        if let Some(ref bounds_buffer) = bounds_buffer {
+            let addr = bounds_buffer.address();
+            let launch_words = max_words[round as usize] as u32;
+            launch!(
+                gpu,
+                kernel,
+                (launch_words as usize * cases.len()).div_ceil(TILE),
+                src,
+                dst,
+                ww,
+                addr,
+                n,
+                pp,
+                ss,
+                rr,
+                round,
+                bb,
+                jj,
+                launch_words
+            )?;
+        } else {
+            launch!(
+                gpu,
+                kernel,
+                (words * cases.len()).div_ceil(TILE),
+                src,
+                dst,
+                ww,
+                n,
+                pp,
+                ss,
+                rr,
+                round,
+                bb,
+                jj
+            )?;
+        }
         std::mem::swap(&mut source, &mut next);
     }
     let result = gpu.download(&source)?;
@@ -270,6 +346,24 @@ fn gpu_subsets(
 fn scale_subset(gpu: &Session<'_>) -> Result<(), String> {
     println!(
         "Subset Sum workload: lists of 192 nonnegative weights; returns complete reachability bitset through target T for each job. CPU uses in-place bitset bounded by the prefix sum. Batch Rayon distributes independent jobs."
+    );
+    for bits in [1usize, 31, 32, 33, 63, 64, 65, 257, 8193] {
+        for cases in [
+            vec![vec![]],
+            vec![vec![0, 1, 31, 32, 33, 63, 64, 65, 10000]],
+            vec![vec![1, 2, 3, 4], vec![65, 0, 10000, 1]],
+        ] {
+            let expected: Vec<_> = cases.iter().map(|x| cpu_subset(x, bits)).collect();
+            for pitch in [FLAT, ATLAS] {
+                let full = gpu_subsets(gpu, &cases, bits, pitch, false)?;
+                let bounded = gpu_subsets(gpu, &cases, bits, pitch, true)?;
+                equal("subset boundary full", &full, &expected)?;
+                equal("subset boundary active", &bounded, &expected)?;
+            }
+        }
+    }
+    println!(
+        "subset active boundary parity: 1/31/32/33/63/64/65/257/8193 bits, empty/zero/large weights, mixed jobs: OK"
     );
     let rounds = 192;
     for (name, jobs) in [("subset-single", 1usize), ("subset-batch", 24)] {
@@ -332,8 +426,13 @@ fn scale_subset(gpu: &Session<'_>) -> Result<(), String> {
             } else {
                 serial
             };
-            let flat = median(&expected, || gpu_subsets(gpu, &cases, bins, FLAT))?;
-            let yae = median(&expected, || gpu_subsets(gpu, &cases, bins, ATLAS))?;
+            let flat = median(&expected, || gpu_subsets(gpu, &cases, bins, FLAT, false))?;
+            let yae = median(&expected, || gpu_subsets(gpu, &cases, bins, ATLAS, false))?;
+            let active_flat = median(&expected, || gpu_subsets(gpu, &cases, bins, FLAT, true))?;
+            let active_atlas = median(&expected, || gpu_subsets(gpu, &cases, bins, ATLAS, true))?;
+            println!(
+                "subset active A/B limit={limit} jobs={jobs} full_flat={flat:.4}ms active_flat={active_flat:.4}ms full_atlas={yae:.4}ms active_atlas={active_atlas:.4}ms (includes prefix preparation, allocation, transfers and result)"
+            );
             let cpu = if serial <= parallel {
                 ("bitset-serial", serial)
             } else {
@@ -626,6 +725,28 @@ fn scale_polynomial(gpu: &Session<'_>) -> Result<(), String> {
         "Polynomial workload: two signed coefficient vectors of unequal length, returning every coefficient modulo {MOD}. CPU takes fastest of exact NTT and schoolbook where feasible. CUDA flat/Yae use exact NTT; both include conversion from signed coefficients."
     );
     let mut curve = Curve::new("polynomial");
+    for n in [1usize, 2, 3, 31, 32, 33, 127, 128, 129] {
+        let a: Vec<u32> = (0..n)
+            .map(|i| ((i * 17 + 5) % MOD as usize) as u32)
+            .collect();
+        let b: Vec<u32> = (0..(n / 2 + 1))
+            .map(|i| ((i * 7 + 3) % MOD as usize) as u32)
+            .collect();
+        let expected = cpu_polynomial(&a, &b, a.len() + b.len() - 1);
+        for pitch in [FLAT, ATLAS] {
+            equal(
+                "NTT grouped boundary",
+                ntt_product_mode(gpu, &a, &b, pitch, expected.len(), true)?.0,
+                expected.clone(),
+            )?;
+            equal(
+                "NTT baseline boundary",
+                ntt_product(gpu, &a, &b, pitch, expected.len())?.0,
+                expected.clone(),
+            )?;
+        }
+    }
+    println!("Polynomial grouped NTT boundary parity: n=1/2/3/31/32/33/127/128/129 OK");
     let residues = |a: &[i32], b: &[i32]| {
         let convert = |a: &[i32]| {
             a.iter()
@@ -683,6 +804,15 @@ fn scale_polynomial(gpu: &Session<'_>) -> Result<(), String> {
         };
         let flat = median(&expected, || ntt(FLAT))?;
         let yae = median(&expected, || ntt(ATLAS))?;
+        let grouped = |pitch| {
+            let (x, y) = residues(&a, &b);
+            ntt_product_mode(gpu, &x, &y, pitch, len, true).map(|(result, _)| result)
+        };
+        let grouped_flat = median(&expected, || grouped(FLAT))?;
+        let grouped_atlas = median(&expected, || grouped(ATLAS))?;
+        println!(
+            "polynomial grouped A/B n={n} full_flat={flat:.4}ms grouped_flat={grouped_flat:.4}ms full_atlas={yae:.4}ms grouped_atlas={grouped_atlas:.4}ms (end-to-end includes root generation, uploads and result)"
+        );
         curve.record(
             n,
             &format!("b_len={m} out_len={len} cpu_ntt_ms={cpu_ntt:.4} cpu_schoolbook_ms={school}"),

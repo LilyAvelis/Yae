@@ -5,3 +5,7 @@ __pycache__/
 .env
 .env.*
 *.log
+/demos/galagern-network/private/
+/demos/galagern-network/local.nix
+*.ovpn
+*.vhdx

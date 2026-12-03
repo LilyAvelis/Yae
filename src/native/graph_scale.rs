@@ -6,6 +6,14 @@ use std::{
     ffi::c_void,
     time::Instant,
 };
+
+#[path = "graph_rounds.rs"]
+mod rounds;
+pub(in crate::native) use rounds::{run as round_experiment, validate_on_device};
+#[path = "graph_methods.rs"]
+mod methods;
+pub(in crate::native) use methods::{ring_experiment, run as method_experiment};
+
 fn p<T>(x: &mut T) -> *mut c_void {
     (x as *mut T).cast()
 }
@@ -96,20 +104,7 @@ fn cpu(op: usize, g: &[Vec<usize>], h: &[Vec<usize>]) -> Vec<u32> {
                 [c, t]
             })
             .collect(),
-        1 => {
-            let mut d = vec![u32::MAX; n];
-            d[0] = 0;
-            let mut q = VecDeque::from([0]);
-            while let Some(u) = q.pop_front() {
-                for &v in &g[u] {
-                    if d[v] == u32::MAX {
-                        d[v] = d[u] + 1;
-                        q.push_back(v);
-                    }
-                }
-            }
-            d
-        }
+        1 => cpu_distances(g, 0, false),
         2 => {
             let mut out = Vec::new();
             for u in 0..n {
@@ -138,25 +133,39 @@ fn cpu(op: usize, g: &[Vec<usize>], h: &[Vec<usize>]) -> Vec<u32> {
             }
             y
         }
-        _ => {
-            let mut d = vec![u32::MAX; n];
-            d[0] = 0;
-            let mut heap = BinaryHeap::from([(Reverse(0u32), 0usize)]);
-            while let Some((Reverse(du), u)) = heap.pop() {
-                if du != d[u] {
-                    continue;
-                }
-                for &v in &g[u] {
-                    let z = du + ((u + v) % 3 + 1) as u32;
-                    if z < d[v] {
-                        d[v] = z;
-                        heap.push((Reverse(z), v));
-                    }
+        _ => cpu_distances(g, 0, true),
+    }
+}
+
+fn cpu_distances(g: &[Vec<usize>], source: usize, weighted: bool) -> Vec<u32> {
+    let mut distance = vec![u32::MAX; g.len()];
+    distance[source] = 0;
+    if !weighted {
+        let mut queue = VecDeque::from([source]);
+        while let Some(u) = queue.pop_front() {
+            for &v in &g[u] {
+                if distance[v] == u32::MAX {
+                    distance[v] = distance[u] + 1;
+                    queue.push_back(v);
                 }
             }
-            d
+        }
+    } else {
+        let mut heap = BinaryHeap::from([(Reverse(0u32), source)]);
+        while let Some((Reverse(du), u)) = heap.pop() {
+            if du != distance[u] {
+                continue;
+            }
+            for &v in &g[u] {
+                let candidate = du + ((u + v) % 3 + 1) as u32;
+                if candidate < distance[v] {
+                    distance[v] = candidate;
+                    heap.push((Reverse(candidate), v));
+                }
+            }
         }
     }
+    distance
 }
 fn cpu_common_parallel(g: &[Vec<usize>], pool: &rayon::ThreadPool) -> Vec<u32> {
     pool.install(|| {

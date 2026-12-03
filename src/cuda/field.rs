@@ -1,4 +1,5 @@
-use super::*;
+use super::native::with_gpu;
+use std::time::{Duration, Instant};
 
 pub struct Run {
     pub final_frame: Vec<u32>,
@@ -6,6 +7,21 @@ pub struct Run {
     pub upload: Duration,
     pub update: Duration,
     pub download: Duration,
+    pub launches: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Replay {
+    None,
+    PerFrame,
+    Batched,
+}
+
+/// Recover the coefficients of a homogeneous linear rule from its truth table.
+pub fn linear_taps(rule: u8) -> Option<u32> {
+    (0u32..8).find(|taps| {
+        (0u32..8).all(|input| u32::from((rule >> input) & 1) == (input & taps).count_ones() % 2)
+    })
 }
 
 pub fn run(
@@ -13,139 +29,129 @@ pub fn run(
     initial: &[u32],
     stride: u32,
     generations: usize,
-    capture: bool,
+    replay: Replay,
+    taps: Option<u32>,
 ) -> Result<Run, String> {
+    if !(1..=512).contains(&stride)
+        || initial.is_empty()
+        || !initial.len().is_multiple_of(stride as usize)
+        || initial.len() / stride as usize > 16_384
+    {
+        return Err("Expected a nonempty packed rectangular field".into());
+    }
     let source = include_str!("../../field.cu").replace("YAE_EXPRESSION", expression);
-    let ptx = compile_source(source.as_bytes(), false)?;
-    let bytes = std::mem::size_of_val(initial);
-    let width = stride;
-    let height = initial.len() as u32 / stride;
-
-    // Both buffers and the PTX live through every launch and synchronous download.
-    unsafe {
-        let cuda: Library =
-            WindowsLibrary::load_with_flags("nvcuda.dll", LOAD_LIBRARY_SEARCH_SYSTEM32)
-                .map_err(|error| format!("Could not load nvcuda.dll: {error}"))?
-                .into();
-        type Init = unsafe extern "system" fn(c_uint) -> c_int;
-        type Device = unsafe extern "system" fn(*mut c_int, c_int) -> c_int;
-        type Create = unsafe extern "system" fn(*mut Handle, c_uint, c_int) -> c_int;
-        type ContextOp = unsafe extern "system" fn(Handle) -> c_int;
-        type Sync = unsafe extern "system" fn() -> c_int;
-        type Load = unsafe extern "system" fn(*mut Handle, *const c_void) -> c_int;
-        type Function = unsafe extern "system" fn(*mut Handle, Handle, *const c_char) -> c_int;
-        type Alloc = unsafe extern "system" fn(*mut DevicePtr, usize) -> c_int;
-        type Upload = unsafe extern "system" fn(DevicePtr, *const c_void, usize) -> c_int;
-        type Download = unsafe extern "system" fn(*mut c_void, DevicePtr, usize) -> c_int;
-        type Launch = unsafe extern "system" fn(
-            Handle,
-            c_uint,
-            c_uint,
-            c_uint,
-            c_uint,
-            c_uint,
-            c_uint,
-            c_uint,
-            Handle,
-            *mut *mut c_void,
-            *mut *mut c_void,
-        ) -> c_int;
-        let init = symbol::<Init>(&cuda, b"cuInit\0")?;
-        let device_get = symbol::<Device>(&cuda, b"cuDeviceGet\0")?;
-        let create = symbol::<Create>(&cuda, b"cuCtxCreate_v2\0")?;
-        let destroy = symbol::<ContextOp>(&cuda, b"cuCtxDestroy_v2\0")?;
-        let sync = symbol::<Sync>(&cuda, b"cuCtxSynchronize\0")?;
-        let load = symbol::<Load>(&cuda, b"cuModuleLoadData\0")?;
-        let function = symbol::<Function>(&cuda, b"cuModuleGetFunction\0")?;
-        let alloc = symbol::<Alloc>(&cuda, b"cuMemAlloc_v2\0")?;
-        let upload = symbol::<Upload>(&cuda, b"cuMemcpyHtoD_v2\0")?;
-        let download = symbol::<Download>(&cuda, b"cuMemcpyDtoH_v2\0")?;
-        let launch = symbol::<Launch>(&cuda, b"cuLaunchKernel\0")?;
-        check(init(0), "cuInit")?;
-        let mut device = 0;
-        check(device_get(&mut device, 0), "cuDeviceGet")?;
-        let mut context = ptr::null_mut();
-        check(create(&mut context, 0, device), "cuCtxCreate_v2")?;
-
-        let result = (|| {
-            let mut module = ptr::null_mut();
-            check(load(&mut module, ptx.as_ptr().cast()), "cuModuleLoadData")?;
-            let mut kernel = ptr::null_mut();
-            check(
-                function(&mut kernel, module, c"field_step".as_ptr()),
-                "cuModuleGetFunction",
-            )?;
-            let (mut current, mut next) = (0, 0);
-            check(alloc(&mut current, bytes), "cuMemAlloc_v2 (field)")?;
-            check(alloc(&mut next, bytes), "cuMemAlloc_v2 (next frame)")?;
-            let start = Instant::now();
-            check(
-                upload(current, initial.as_ptr().cast(), bytes),
-                "cuMemcpyHtoD_v2 (field)",
-            )?;
-            check(sync(), "cuCtxSynchronize (upload)")?;
-            let upload_time = start.elapsed();
-
-            let mut frames = Vec::new();
-            if capture {
-                frames.push(initial.to_vec());
+    let grid = [
+        stride.div_ceil(32),
+        (initial.len() as u32 / stride).div_ceil(4),
+        1,
+    ];
+    with_gpu(&source, |gpu| {
+        let mut current = gpu.allocate::<u32>(initial.len())?;
+        let history_words = initial
+            .len()
+            .checked_mul(generations)
+            .ok_or("Replay size overflow")?;
+        if replay != Replay::None
+            && history_words
+                .checked_add(initial.len())
+                .is_none_or(|total| total > 8_000_000)
+        {
+            return Err("Replay is too large. Use a smaller field or fewer generations.".into());
+        }
+        let batched = replay == Replay::Batched && history_words != 0;
+        let mut next = gpu.allocate::<u32>(if batched {
+            history_words
+        } else {
+            initial.len()
+        })?;
+        let start = Instant::now();
+        gpu.write(&current, initial)?;
+        let upload = start.elapsed();
+        let taps = taps.filter(|_| replay == Replay::None);
+        let kernel = gpu.kernel(if taps.is_some() {
+            c"field_linear_jump"
+        } else {
+            c"field_step"
+        })?;
+        let mut frames = Vec::new();
+        if replay != Replay::None {
+            frames.push(initial.to_vec());
+        }
+        let width = stride * 32;
+        // Over GF(2), raising the sum of the taps to 2^k doubles each
+        // shift without cross terms. Compose only the set bits of time.
+        let jumps: Vec<u32> = if taps.is_some() {
+            let mut distance = 1;
+            let mut pending = generations;
+            let mut jumps = Vec::with_capacity(generations.count_ones() as usize);
+            while pending != 0 {
+                if pending & 1 != 0 {
+                    jumps.push(distance);
+                }
+                pending >>= 1;
+                distance = distance * 2 % width;
             }
-            let start = Instant::now();
-            for _ in 0..generations {
-                let mut stride_arg = width;
-                let mut height_arg = height;
-                let mut args = [
-                    (&mut current as *mut DevicePtr).cast(),
-                    (&mut next as *mut DevicePtr).cast(),
-                    (&mut stride_arg as *mut u32).cast(),
-                    (&mut height_arg as *mut u32).cast(),
-                ];
-                check(
-                    launch(
-                        kernel,
-                        width.div_ceil(32),
-                        height.div_ceil(4),
-                        1,
-                        32,
-                        4,
-                        1,
-                        0,
-                        ptr::null_mut(),
-                        args.as_mut_ptr(),
-                        ptr::null_mut(),
-                    ),
-                    "cuLaunchKernel (field_step)",
-                )?;
-                std::mem::swap(&mut current, &mut next);
-                if capture {
-                    let mut frame = vec![0; initial.len()];
-                    check(
-                        download(frame.as_mut_ptr().cast(), current, bytes),
-                        "cuMemcpyDtoH_v2 (replay)",
-                    )?;
-                    frames.push(frame);
+            jumps
+        } else {
+            Vec::new()
+        };
+        let launches = if taps.is_some() {
+            jumps.len()
+        } else {
+            generations
+        };
+        let start = Instant::now();
+        for i in 0..launches {
+            let mut src = current.address();
+            let mut dst = next.address();
+            if batched {
+                let frame_bytes = size_of_val(initial) as u64;
+                dst += i as u64 * frame_bytes;
+                if i != 0 {
+                    src = dst - frame_bytes;
                 }
             }
-            check(sync(), "cuCtxSynchronize (generations)")?;
-            let update = start.elapsed();
-            let mut final_frame = vec![0; initial.len()];
-            let start = Instant::now();
-            check(
-                download(final_frame.as_mut_ptr().cast(), current, bytes),
-                "cuMemcpyDtoH_v2 (final)",
-            )?;
-            Ok(Run {
-                final_frame,
-                frames,
-                upload: upload_time,
-                update,
-                download: start.elapsed(),
-            })
-        })();
-        let cleanup = check(destroy(context), "cuCtxDestroy_v2");
-        match (result, cleanup) {
-            (Ok(run), Ok(())) => Ok(run),
-            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+            let mut row_words = stride;
+            let mut rows = initial.len() as u32 / stride;
+            let mut selected_taps = taps.unwrap_or_default();
+            let mut distance = jumps.get(i).copied().unwrap_or_default();
+            let mut args = [
+                std::ptr::from_mut(&mut src).cast(),
+                std::ptr::from_mut(&mut dst).cast(),
+                std::ptr::from_mut(&mut row_words).cast(),
+                std::ptr::from_mut(&mut rows).cast(),
+                std::ptr::from_mut(&mut selected_taps).cast(),
+                std::ptr::from_mut(&mut distance).cast(),
+            ];
+            let arity = if taps.is_some() { 6 } else { 4 };
+            // The grid covers the packed rectangle. The kernel guards both
+            // dimensions and reads only from the disjoint previous frame.
+            unsafe { gpu.launch(&kernel, grid, [32, 4, 1], &mut args[..arity])? };
+            if !batched {
+                std::mem::swap(&mut current, &mut next);
+            }
+            if replay == Replay::PerFrame {
+                frames.push(gpu.download(&current)?);
+            }
         }
-    }
+        gpu.sync()?;
+        let update = start.elapsed();
+        let start = Instant::now();
+        if batched {
+            let words = gpu.download(&next)?;
+            frames.extend(words.chunks_exact(initial.len()).map(<[u32]>::to_vec));
+        }
+        let final_frame = match frames.last() {
+            Some(frame) => frame.clone(),
+            None => gpu.download(&current)?,
+        };
+        Ok(Run {
+            final_frame,
+            frames,
+            upload,
+            update,
+            download: start.elapsed(),
+            launches,
+        })
+    })
 }
